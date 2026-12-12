@@ -8,12 +8,16 @@ dekho kaun kisko kitna dega, aur UPI se settle karo. No ads, no limits.
 
 ## Features
 
-- Group banana, doston ko sirf naam se add karna, invite code
-- 4 split types: Equal, Exact amount, Percentage, My Treat
+- Multiple groups + switcher, doston ko sirf naam se add karna, invite code
+- 5 split types: Equal, Exact amount, Percentage, Item-by-item, My Treat
 - Balance card + debt simplification (sabse kam payments)
 - UPI settle-up (GPay/PhonePe/Paytm), partial payment, Undo
-- Category-wise kharcha insights, CSV export
-- Lightweight: poora build ~244 KB, dark mode support
+- Expense comments + activity feed
+- Recurring kharche (rent/bijli) — date aate hi apne aap add
+- Trip tab: group chat, who-pays-next wheel, awards, settle celebration
+- 3 languages: Hinglish / हिंदी / বাংলা
+- Category-wise kharcha insights, CSV + PDF export
+- Lightweight: poora build ~264 KB, dark mode support
 - Paise ka hisaab integer paise me, unit tests ke saath
 
 ## Free me chalao
@@ -32,7 +36,7 @@ MIT — free hai, use karo, badlo, baanto. Bas license notice rakho.
 
 ---
 
-## Abhi kya bana hai (v0.2 — Modules 1–3 + split types)
+## Abhi kya bana hai (v1.0 — local-complete)
 
 - Onboarding: naam + UPI ID, 2-step group create, doston ko naam se add
 - Invite code + WhatsApp invite share
@@ -68,14 +72,14 @@ computer ke IP se phone browser me kholo.
 
 ## Roadmap (spec: RoomMate_SplitSimple_Style_Spec.md)
 
-1. ✅ Account + Group (local version)
-2. ✅ Kharcha equal/exact/percentage/My Treat split (item-by-item baki)
+1. ✅ Account + multiple groups (local version)
+2. ✅ Kharcha equal/exact/percentage/item-by-item/My Treat split
 3. ✅ Balance + Settle/UPI (partial + undo sahit)
 4. ⏳ Firebase login + multi-phone sync, invite link se join
-5. ⏳ Exact/percentage/item split, my treat, comments, activity feed
-6. ⏳ Recurring rent/bijli, PDF export (insights + CSV ho gaya)
-7. ⏳ Trip chat, wheel, awards, stickers
-8. ⏳ 9 languages, receipt AI scan
+5. ✅ Comments, activity feed
+6. ✅ Recurring rent/bijli, PDF export, insights + CSV
+7. ✅ Trip chat, wheel, awards, celebration (stickers baki)
+8. ✅ Hinglish/हिंदी/বাংলা (aur languages + receipt AI scan baki)
 9. ⏳ Capacitor Android build, Play Store release
 
 ## Privacy rules (SplitSimple se better)

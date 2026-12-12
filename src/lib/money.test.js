@@ -118,3 +118,28 @@ test('expensesToCsv escapes commas and quotes', () => {
   assert.ok(csv.includes('"Dinner, ""special"""'));
   assert.ok(csv.includes('900.00'));
 });
+
+import { splitItems, computeAwards } from './money.js';
+
+test('splitItems aggregates per-member shares and total', () => {
+  const { totalPaise, shares } = splitItems([
+    { name: 'Pizza', amountPaise: 60000, memberIds: ['a', 'b'] },
+    { name: 'Cold drink', amountPaise: 9000, memberIds: ['a', 'b', 'c'] },
+  ]);
+  assert.equal(totalPaise, 69000);
+  assert.equal(shares.reduce((s, x) => s + x.sharePaise, 0), 69000);
+  assert.equal(shares.find((s) => s.memberId === 'c').sharePaise, 3000);
+  assert.throws(() => splitItems([{ name: 'X', amountPaise: 100, memberIds: [] }]));
+});
+
+test('computeAwards finds top payer, generous and biggest bill', () => {
+  const awards = computeAwards([
+    { payerId: 'a', amountPaise: 90000, splitType: 'equal', desc: 'Dinner' },
+    { payerId: 'b', amountPaise: 30000, splitType: 'treat', desc: 'Chai treat' },
+    { payerId: 'a', amountPaise: 10000, splitType: 'equal', desc: 'Cab' },
+  ]);
+  assert.equal(awards.topPayer.memberId, 'a');
+  assert.equal(awards.mostGenerous.memberId, 'b');
+  assert.equal(awards.biggestBill.desc, 'Dinner');
+  assert.equal(computeAwards([]), null);
+});

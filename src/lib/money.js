@@ -157,3 +157,42 @@ export function expensesToCsv(expenses, nameOf) {
   });
   return [header, ...lines].join('\n');
 }
+
+// Item-by-item split: items [{ name, amountPaise, memberIds }]
+// Each item is split equally among its assigned members.
+// Returns { totalPaise, shares } with shares aggregated per member.
+export function splitItems(items) {
+  if (!items.length) throw new Error('No items');
+  const byMember = {};
+  let totalPaise = 0;
+  for (const item of items) {
+    if (!item.memberIds?.length) throw new Error('Item has no members');
+    if (!(item.amountPaise > 0)) throw new Error('Item amount must be positive');
+    totalPaise += item.amountPaise;
+    for (const s of splitEqual(item.amountPaise, item.memberIds)) {
+      byMember[s.memberId] = (byMember[s.memberId] ?? 0) + s.sharePaise;
+    }
+  }
+  return {
+    totalPaise,
+    shares: Object.entries(byMember).map(([memberId, sharePaise]) => ({ memberId, sharePaise })),
+  };
+}
+
+// Trip awards from expense data.
+export function computeAwards(expenses) {
+  if (!expenses.length) return null;
+  const paid = {};
+  const treats = {};
+  let biggest = null;
+  for (const e of expenses) {
+    paid[e.payerId] = (paid[e.payerId] ?? 0) + e.amountPaise;
+    if (e.splitType === 'treat') treats[e.payerId] = (treats[e.payerId] ?? 0) + e.amountPaise;
+    if (!biggest || e.amountPaise > biggest.amountPaise) biggest = e;
+  }
+  const top = (obj) => {
+    const entries = Object.entries(obj).sort((a, b) => b[1] - a[1]);
+    return entries.length ? { memberId: entries[0][0], amountPaise: entries[0][1] } : null;
+  };
+  return { topPayer: top(paid), mostGenerous: top(treats), biggestBill: biggest };
+}
