@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   toPaise, formatINR, splitEqual, splitExact, splitPercent, splitItems,
   categoryTotals, expensesToCsv, computeBalances, simplifyDebts,
-  computeAwards, upiLink, inviteCode, toPaiseSafe,
+  computeAwards, upiLink, inviteCode, toPaiseSafe, amountInWords,
 } from './lib/money.js';
 import {
   emptyHousehold, normalizeGroup, isValidPeriod, rentPending, rentStatus,
@@ -1284,7 +1284,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.4.0</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.4.1</span></span><span>›</span>
             </button>
           </section>
 
@@ -1292,7 +1292,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.4.0</p>
+            <p className="muted">Split Expenses · Version 1.4.1</p>
             <p>A simple app for splitting expenses between roommates,
               friends and family — create a group, add expenses, see who
               pays whom and how much, and settle up with UPI.</p>
@@ -1320,7 +1320,7 @@ export default function App() {
               }
             }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="developer-credit">RoomMate 1.4.0 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
+          <p className="developer-credit">RoomMate 1.4.1 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 
@@ -1837,6 +1837,7 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
         ) : (
           <p className="amount-label">₹ {formatINR(amountPaise)} <span className="muted small">(items total)</span></p>
         )}
+        {amountPaise > 0 && <p className="amount-words">{amountInWords(amountPaise)}</p>}
         <label>{t('whatFor')}
           <input value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="Dinner, vegetables, cab…" />
         </label>
@@ -2412,6 +2413,7 @@ function SettleRow({ payment, fromName, toName, toUpi, onUpiSave, onDone }) {
         <span><strong>{fromName}</strong> → <strong>{toName}</strong></span>
         <strong>{formatINR(payment.amountPaise)}</strong>
       </div>
+      <p className="amount-words">{amountInWords(payAmount)}</p>
       <div className="row">
         <input placeholder={`${toName}'s UPI ID`} value={upi}
           onChange={(e) => setUpi(e.target.value)} onBlur={() => onUpiSave(upi.trim())} />

@@ -222,3 +222,45 @@ export function computeAwards(expenses) {
   };
   return { topPayer: top(paid), mostGenerous: top(treats), biggestBill: biggest };
 }
+
+// Amount in words, Indian numbering (Thousand / Lakh / Crore), English.
+// amountInWords(25000) -> "Rupees Two Hundred Fifty Only"
+// amountInWords(123450) -> "Rupees One Thousand Two Hundred Thirty Four and Paise Fifty Only"
+// Invalid / empty input -> "" so the UI can simply hide the line.
+const ONES = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight',
+  'Nine', 'Ten', 'Eleven', 'Twelve', 'Thirteen', 'Fourteen', 'Fifteen', 'Sixteen',
+  'Seventeen', 'Eighteen', 'Nineteen'];
+const TENS = ['', '', 'Twenty', 'Thirty', 'Forty', 'Fifty', 'Sixty', 'Seventy', 'Eighty', 'Ninety'];
+
+function twoDigitWords(n) {
+  if (n < 20) return ONES[n];
+  return TENS[Math.floor(n / 10)] + (n % 10 ? ` ${ONES[n % 10]}` : '');
+}
+
+function rupeesInWords(n) {
+  if (n === 0) return 'Zero';
+  const parts = [];
+  const crore = Math.floor(n / 10000000);
+  const lakh = Math.floor((n % 10000000) / 100000);
+  const thousand = Math.floor((n % 100000) / 1000);
+  const hundred = Math.floor((n % 1000) / 100);
+  const rest = n % 100;
+  if (crore) parts.push(`${rupeesInWords(crore)} Crore`);
+  if (lakh) parts.push(`${twoDigitWords(lakh)} Lakh`);
+  if (thousand) parts.push(`${twoDigitWords(thousand)} Thousand`);
+  if (hundred) parts.push(`${ONES[hundred]} Hundred`);
+  if (rest) parts.push(twoDigitWords(rest));
+  return parts.join(' ');
+}
+
+export function amountInWords(paise) {
+  if (!Number.isFinite(paise)) return '';
+  paise = Math.round(paise);
+  if (paise < 0) return '';
+  if (paise === 0) return 'Rupees Zero Only';
+  const rupees = Math.floor(paise / 100);
+  const rem = paise % 100;
+  if (rupees === 0) return `Paise ${twoDigitWords(rem)} Only`;
+  const base = `Rupees ${rupeesInWords(rupees)}`;
+  return rem ? `${base} and Paise ${twoDigitWords(rem)} Only` : `${base} Only`;
+}

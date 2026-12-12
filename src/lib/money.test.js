@@ -233,3 +233,20 @@ test('fuzz: balances sum zero and debts clear (500 random groups)', () => {
     }
   }
 });
+
+test('amountInWords uses Indian numbering (Lakh/Crore)', async () => {
+  const { amountInWords } = await import('./money.js');
+  assert.equal(amountInWords(25000), 'Rupees Two Hundred Fifty Only');
+  assert.equal(amountInWords(100000), 'Rupees One Thousand Only');
+  assert.equal(amountInWords(10000000), 'Rupees One Lakh Only');
+  assert.equal(amountInWords(1000000000), 'Rupees One Crore Only');
+  assert.equal(amountInWords(123450),
+    'Rupees One Thousand Two Hundred Thirty Four and Paise Fifty Only');
+  assert.equal(amountInWords(12500000), 'Rupees One Lakh Twenty Five Thousand Only');
+  assert.equal(amountInWords(0), 'Rupees Zero Only');
+  assert.equal(amountInWords(50), 'Paise Fifty Only');
+  assert.equal(amountInWords(NaN), '');
+  assert.equal(amountInWords(-100), '');
+  assert.equal(amountInWords('abc'), '');
+  assert.equal(amountInWords(undefined), '');
+});

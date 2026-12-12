@@ -50,7 +50,7 @@ MIT — free to use, modify and share. Just keep the license notice.
 
 ---
 
-## What is built so far (v1.4.0)
+## What is built so far (v1.4.1)
 
 - Onboarding: name + UPI ID, group creation, add friends by name
 - Invite code + WhatsApp invite share + invite QR
