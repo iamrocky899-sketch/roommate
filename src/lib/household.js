@@ -1,4 +1,4 @@
-// RoomMate "Ghar" (household) logic — rent ledger, food contributions,
+// RoomMate household logic — rent ledger, food contributions,
 // grocery list. Pure functions, integer paise, unit-tested.
 
 export function emptyHousehold() {
@@ -9,17 +9,26 @@ export function emptyHousehold() {
   };
 }
 
+// Category ids are stable in saved data; labels are English only.
+export const CATEGORY_LABELS = {
+  Khana: 'Food', Grocery: 'Grocery', Rent: 'Rent',
+  Bijli: 'Electricity', Travel: 'Travel', Other: 'Other',
+};
+export function categoryLabel(id) {
+  return CATEGORY_LABELS[id] ?? id ?? 'Other';
+}
+
 // Fill household/admin defaults on any group (old local/cloud shapes).
 export function normalizeGroup(g, fallbackAdminId) {
   if (!g || typeof g !== 'object') return g;
   const members = (Array.isArray(g.members) ? g.members : [])
     .filter((m) => m && m.id)
-    .map((m) => ({ ...m, name: typeof m.name === 'string' && m.name.trim() ? m.name : 'Dost' }));
+    .map((m) => ({ ...m, name: typeof m.name === 'string' && m.name.trim() ? m.name : 'Friend' }));
   const h = g.household && typeof g.household === 'object' ? g.household : {};
   const food = h.food && typeof h.food === 'object' ? h.food : {};
   const adminId = g.adminId ?? fallbackAdminId ?? members[0]?.id ?? null;
-  // Creator = jisne group banaya. Purane groups me creatorId nahi hota:
-  // tab admin (agar wo member hai) warna pehla member creator mana jayega.
+  // Creator = who created the group. Older groups have no creatorId:
+  // then the admin (if a member), otherwise the first member, is creator.
   const creatorId = members.some((m) => m.id === g.creatorId) ? g.creatorId
     : members.some((m) => m.id === adminId) ? adminId
     : members[0]?.id ?? null;
@@ -33,7 +42,7 @@ export function normalizeGroup(g, fallbackAdminId) {
     creatorUid,
     expenses: (Array.isArray(g.expenses) ? g.expenses : [])
       .filter((e) => e && e.id && Number.isFinite(e.amountPaise) && Array.isArray(e.shares))
-      .map((e) => ({ ...e, desc: e.desc ?? 'Kharcha', category: e.category ?? 'Other',
+      .map((e) => ({ ...e, desc: e.desc ?? 'Expense', category: e.category ?? 'Other',
         createdAt: Number.isFinite(e.createdAt) ? e.createdAt : 0, comments: e.comments ?? [] })),
     settlements: (Array.isArray(g.settlements) ? g.settlements : [])
       .filter((x) => x && x.id && Number.isFinite(x.amountPaise)),
@@ -54,9 +63,9 @@ export function normalizeGroup(g, fallbackAdminId) {
   };
 }
 
-// Sirf group banane wala (creator) hi group delete kar sakta hai.
-// Local member id ya Firebase uid — dono me se koi match ho to creator hai
-// (dusre phone par local id alag ho sakta hai, uid wahi rehta hai).
+// Only the group creator can delete the group. A match on either the
+// local member id or the Firebase uid counts (the local id may differ
+// on another phone, the uid stays the same).
 export function isGroupCreator(group, meId, uid) {
   if (!group) return false;
   const g = normalizeGroup(group);
@@ -66,7 +75,7 @@ export function isGroupCreator(group, meId, uid) {
   return Boolean(uid && creator?.uid && creator.uid === uid);
 }
 
-// Delete se pehle hatane wale baki members (creator ko chhodkar sab).
+// Members who must be removed before deletion (everyone except creator).
 export function membersBlockingDelete(group) {
   const g = normalizeGroup(group);
   return g.members.filter((m) => m.id !== g.creatorId);
@@ -147,7 +156,7 @@ export function pendingDues(group) {
 }
 
 export function whatsappReminderUrl({ name, amountText, what, groupName }) {
-  const text = `Namaste ${name} 🙏 RoomMate reminder: "${groupName}" me tumhara ${what} ${amountText} baki hai. Jab ho sake settle kar dena. Dhanyavaad!`;
+  const text = `Hello ${name} 🙏 RoomMate reminder: your ${what} of ${amountText} is pending in "${groupName}". Please settle it when you can. Thank you!`;
   return `https://wa.me/?text=${encodeURIComponent(text)}`;
 }
 
@@ -164,9 +173,9 @@ export function groupToExcelHtml(group, balances, nameOf, formatINR) {
   const rupees = (p) => (p / 100).toFixed(2);
   return '<html xmlns:x="urn:schemas-microsoft-com:office:excel"><head><meta charset="utf-8">' +
     `<title>RoomMate ${esc(g.name)}</title></head><body><h1>RoomMate — ${esc(g.name)}</h1>` +
-    table('Kharche', ['Date', 'Description', 'Category', 'Paid By', 'Amount (INR)', 'Split Type'],
+    table('Expenses', ['Date', 'Description', 'Category', 'Paid By', 'Amount (INR)', 'Split Type'],
       g.expenses.map((e) => [
-        new Date(e.createdAt).toISOString().slice(0, 10), e.desc, e.category,
+        new Date(e.createdAt).toISOString().slice(0, 10), e.desc, categoryLabel(e.category),
         nameOf(e.payerId), rupees(e.amountPaise), e.splitType ?? 'equal',
       ])) +
     table('Balances', ['Member', 'Balance (INR)'],
@@ -181,7 +190,7 @@ export function groupToExcelHtml(group, balances, nameOf, formatINR) {
         new Date(c.createdAt).toISOString().slice(0, 10), nameOf(c.memberId),
         rupees(c.amountPaise), c.period ?? '', c.note ?? '',
       ])) +
-    `<p>Developer: Rakibul Islam (Rocky) · RoomMate — ${esc(formatINR(0))} ads, bilkul free</p></body></html>`;
+    `<p>Developer: Rakibul Islam (Rocky) · RoomMate — ${esc(formatINR(0))} ads, completely free</p></body></html>`;
 }
 
 // JSON backup (Drive-backup substitute): full state export/import.
@@ -193,19 +202,19 @@ export function makeBackup(state) {
 
 export function parseBackup(text) {
   let data;
-  try { data = JSON.parse(text); } catch { throw new Error('Backup file sahi JSON nahi hai'); }
+  try { data = JSON.parse(text); } catch { throw new Error('The backup file is not valid JSON'); }
   const state = data?.app === 'roommate' && data.state ? data.state : data;
   if (!state || typeof state !== 'object' || !state.me?.id || !Array.isArray(state.groups) || !state.groups.length) {
-    throw new Error('Ye RoomMate backup nahi lagta (me/groups missing)');
+    throw new Error('This does not look like a RoomMate backup (me/groups missing)');
   }
   for (const g of state.groups) {
     if (!g?.id || !Array.isArray(g.members) || !g.members.length) {
-      throw new Error('Backup me ek group kharab hai (members missing)');
+      throw new Error('One group in the backup is damaged (members missing)');
     }
   }
   return {
     ...state,
-    lang: state.lang ?? 'hinglish',
+    lang: 'english', // English only; older saved languages are migrated
     groups: state.groups.map((g) => normalizeGroup(g, state.me.id)),
     activeGroupId: state.groups.some((g) => g.id === state.activeGroupId)
       ? state.activeGroupId : state.groups[0].id,

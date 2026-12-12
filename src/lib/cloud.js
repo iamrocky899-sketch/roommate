@@ -78,8 +78,8 @@ function groupDoc(group, uid) {
   // Receipt photos live in the receipts subcollection; the group doc only
   // carries hasReceipt so it stays far under the 1MB doc limit.
   const memberUidList = (group.members ?? []).map((m) => m.uid).filter(Boolean);
-  // Creator ki uid hamesha saath jaye — delete ka haq rules me isi se
-  // check hota hai. Creator member ki uid pata ho to wahi creatorUid hai.
+  // The creator uid always travels with the group — the delete right
+  // is checked from it in the rules. If known, it is creatorUid.
   const creatorMember = (group.members ?? []).find((m) => m.id === group.creatorId);
   return {
     ...rest,
@@ -99,8 +99,8 @@ export async function deleteCloudGroup(group) {
     const snap = await getDocs(collection(db, 'groups', group.id, 'receipts'));
     await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
   } catch { /* receipts may not exist / rules not published yet */ }
-  // Invite code group se pehle: uske rules group doc ko get() karte hain,
-  // group pehle ud gaya to code delete nahi hoga.
+  // Invite code before the group: its rules get() the group doc, so
+  // if the group goes first, the code cannot be deleted.
   if (group.code) {
     try { await deleteDoc(doc(db, 'inviteCodes', group.code)); } catch { /* already gone */ }
   }
@@ -132,12 +132,12 @@ export async function uploadAll(groups, uid) {
 }
 
 // --- Shared receipt photos -------------------------------------------------
-// One doc per expense receipt. Throws a Hinglish message when too large.
+// One doc per expense receipt. Throws an English message when too large.
 export async function uploadReceipt(groupId, expense, uid) {
   ensure();
   if (!expense?.receipt) return;
   if (receiptTooLarge(expense.receipt)) {
-    throw new Error('Receipt photo bahut badi hai — chhoti photo lagao, tab sabko dikhegi.');
+    throw new Error('Receipt photo is too large — please attach a smaller photo so everyone can see it.');
   }
   await setDoc(doc(db, 'groups', groupId, 'receipts', expense.id), {
     dataUrl: expense.receipt,
@@ -186,7 +186,7 @@ export function mergeGroups(local, remote) {
         .filter((e) => e.receipt).map((e) => [e.id, e.receipt]));
       byId.set(r.id, {
         ...r,
-        // Creator fields kabhi khoye nahi: remote me na hon to local wale rakho.
+        // Never lose creator fields: keep the local ones if remote lacks them.
         creatorId: r.creatorId ?? l?.creatorId ?? null,
         creatorUid: r.creatorUid ?? l?.creatorUid ?? null,
         expenses: (r.expenses ?? []).map((e) => (receipts.has(e.id)
@@ -215,7 +215,7 @@ export async function joinByCode(code, user, me) {
     const takenIds = new Set((group.members ?? []).map((m) => m.id));
     const myId = me?.id && !takenIds.has(me.id) ? me.id : user.uid;
     group.members = [...(group.members ?? []),
-      { id: myId, name: user.name || me?.name || 'Dost', upiId: me?.upiId ?? '', uid: user.uid }];
+      { id: myId, name: user.name || me?.name || 'Friend', upiId: me?.upiId ?? '', uid: user.uid }];
     group.updatedAt = Date.now();
     group.updatedBy = user.uid;
     await setDoc(ref, group);

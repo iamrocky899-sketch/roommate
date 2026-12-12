@@ -8,10 +8,10 @@ import {
   emptyHousehold, normalizeGroup, isValidPeriod, rentPending, rentStatus,
   rentSummary, applyRentPayment, foodSummary, pendingDues,
   whatsappReminderUrl, groupToExcelHtml, makeBackup, parseBackup,
-  isGroupCreator, membersBlockingDelete,
+  isGroupCreator, membersBlockingDelete, categoryLabel,
 } from './lib/household.js';
-import { LANGS, makeT } from './lib/i18n.js';
-import { TERMS_META, TERMS_SUMMARY_HINGLISH, TERMS_SECTIONS } from './lib/terms.js';
+import { makeT } from './lib/i18n.js';
+import { TERMS_META, TERMS_SUMMARY, TERMS_SECTIONS } from './lib/terms.js';
 import { APP_ICON } from './lib/icon.js';
 import QRCode from 'qrcode';
 import {
@@ -34,7 +34,12 @@ const queueDeletedReceipt = (groupId, expenseId) => {
     localStorage.setItem(DELETED_RECEIPTS_KEY, JSON.stringify(q));
   } catch { /* storage full — orphan receipt doc is harmless */ }
 };
-const CATEGORIES = ['Khana', 'Grocery', 'Rent', 'Bijli', 'Travel', 'Other'];
+// Category ids stay stable in saved data; labels are English only.
+const CATEGORIES = [
+  { id: 'Khana', label: 'Food' }, { id: 'Grocery', label: 'Grocery' },
+  { id: 'Rent', label: 'Rent' }, { id: 'Bijli', label: 'Electricity' },
+  { id: 'Travel', label: 'Travel' }, { id: 'Other', label: 'Other' },
+];
 const GROUP_TYPES = ['Flat / Roommates', 'Trip', 'Couple', 'Family', 'Office', 'Other'];
 
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -56,13 +61,14 @@ const escHtml = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt
 
 // Migrate v0.2 state { me, group, members, expenses, settlements } to
 // v1.0 { me, lang, groups: [...], activeGroupId } without losing data.
+// English only: any saved lang value migrates to 'english'.
 function migrate(raw) {
   if (!raw || typeof raw !== 'object') return null;
   if (Array.isArray(raw.groups)) {
     const groups = raw.groups.filter((g) => g && g.id && Array.isArray(g.members) && g.members.length)
       .map((g) => normalizeGroup(g, raw.me?.id));
     if (!raw.me?.id || !groups.length) return null;
-    return { ...raw, groups,
+    return { ...raw, lang: 'english', groups,
       activeGroupId: groups.some((g) => g.id === raw.activeGroupId) ? raw.activeGroupId : groups[0].id };
   }
   if (raw.me && raw.group) {
@@ -71,7 +77,7 @@ function migrate(raw) {
       settlements: raw.settlements ?? [], chat: [], recurring: [],
     };
     const ng = normalizeGroup(g, raw.me.id);
-    return { me: raw.me, lang: 'hinglish', groups: [ng], activeGroupId: ng.id };
+    return { me: raw.me, lang: 'english', groups: [ng], activeGroupId: ng.id };
   }
   return null;
 }
@@ -146,7 +152,7 @@ export default function App() {
   const [state, setState] = useState(() => {
     const loaded = loadState();
     const base = loaded ? applyRecurring(loaded)
-      : { me: null, lang: 'hinglish', groups: [], activeGroupId: null };
+      : { me: null, lang: 'english', groups: [], activeGroupId: null };
     return { ...base, settings: { ...DEFAULT_SETTINGS, ...(base.settings ?? {}),
       notif: { ...DEFAULT_SETTINGS.notif, ...(base.settings?.notif ?? {}) } } };
   });
@@ -166,7 +172,7 @@ export default function App() {
   const [deleteModal, setDeleteModal] = useState(null); // {type, member?}
   const [notifPerm, setNotifPerm] = useState(
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
-  const t = makeT(state.lang);
+  const t = makeT(); // English only
   const settings = state.settings;
   const [cloudUser, setCloudUser] = useState(null);
   const [storageError, setStorageError] = useState('');
@@ -195,7 +201,7 @@ export default function App() {
       localStorage.setItem('roommate-cloud', '1');
       cloud.onAuth(setCloudUser);
       await cloud.signInGoogle();
-    } catch { setSyncMsg('⚠️ Sign in nahi ho paya — dobara try karo.'); }
+    } catch { setSyncMsg('⚠️ Sign-in failed — please try again.'); }
   };
   const handleSignOut = async () => {
     try { await cloudRef.current?.signOutCloud(); } catch { /* ignore */ }
@@ -210,7 +216,7 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
-        setSyncMsg('☁️ Sync ho raha hai…');
+        setSyncMsg('☁️ Syncing…');
         const cur = stateRef.current;
         if (cur.me && cur.me.uid !== cloudUser.uid) {
           setState((st) => ({
@@ -220,8 +226,8 @@ export default function App() {
               const ng = normalizeGroup(g, st.me.id);
               return {
                 ...ng,
-                // Main creator hoon to meri Firebase uid creatorUid banegi,
-                // taaki dusre phone par bhi delete ka haq sirf mujhe rahe.
+                // If I am the creator, my Firebase uid becomes creatorUid,
+                // so only I can delete the group from any phone.
                 creatorUid: ng.creatorId === st.me.id ? cloudUser.uid : ng.creatorUid,
                 members: ng.members.map((m) => (m.id === st.me.id ? { ...m, uid: cloudUser.uid } : m)),
               };
@@ -244,7 +250,7 @@ export default function App() {
           }
         }
         if (receiptErrors.length) {
-          setSyncMsg('⚠️ Kuch receipt photos upload nahi hui — photo badi ho sakti hai ya rules publish nahi hue.');
+          setSyncMsg('⚠️ Some receipt photos could not be uploaded — the photo may be too large, or the rules may not be published yet.');
         }
         for (const d of readDeletedReceipts()) {
           try { await cloud.deleteReceipt(d.groupId, d.expenseId); } catch { /* already gone */ }
@@ -260,10 +266,10 @@ export default function App() {
               ? st.activeGroupId : groups[0]?.id ?? st.activeGroupId;
             return { ...st, groups, activeGroupId };
           });
-          setSyncMsg('☁️ Live sync on hai — sabke phone par ek hi hisaab dikhega.');
-        }, () => setSyncMsg('⚠️ Sync ruk gaya — Firestore rules publish hue hain ya nahi, check karo.'));
+          setSyncMsg('☁️ Live sync is on — everyone sees the same accounts on their phone.');
+        }, () => setSyncMsg('⚠️ Sync stopped — please check whether the Firestore rules are published.'));
       } catch {
-        if (!cancelled) setSyncMsg('⚠️ Sync nahi ho paya — internet ya Firestore rules check karo.');
+        if (!cancelled) setSyncMsg('⚠️ Sync failed — please check your internet or the Firestore rules.');
       }
     })();
     return () => { cancelled = true; unwatch?.(); };
@@ -278,7 +284,7 @@ export default function App() {
         if (syncedRef.current.get(g.id) === json) continue;
         (cloudRef.current?.uploadGroup(g, cloudUser.uid) ?? Promise.reject())
           .then(() => syncedRef.current.set(g.id, json))
-          .catch(() => setSyncMsg('⚠️ Ek change sync nahi hua — dobara try hoga.'));
+          .catch(() => setSyncMsg('⚠️ One change did not sync — it will retry automatically.'));
       }
     }, 800);
     return () => clearTimeout(timer);
@@ -303,9 +309,9 @@ export default function App() {
           receiptSyncedRef.current.set(key, expense.receipt);
         } catch (err) {
           if (!dead) {
-            setSyncMsg(err?.message?.includes('badi')
+            setSyncMsg(err?.message?.includes('too large')
               ? `⚠️ ${err.message}`
-              : '⚠️ Receipt photo sabko bhejna nahi ho paya — internet ya Firestore rules check karo, dobara try hoga.');
+              : '⚠️ The receipt photo could not be shared with everyone — check your internet or the Firestore rules; it will retry.');
           }
         }
       }
@@ -324,9 +330,9 @@ export default function App() {
             ({ ...e, hasReceipt: Boolean(receipt || e.hasReceipt) })),
         })) };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
-        setStorageError('⚠️ Phone storage full hai — receipt photos save nahi ho payi, baki data save hai.');
+        setStorageError('⚠️ Phone storage is full — receipt photos could not be saved, but the rest of your data is saved.');
       } catch {
-        setStorageError('⚠️ Data save nahi ho paya — phone storage full hai. Settings se JSON backup lekar kuch data delete karo.');
+        setStorageError('⚠️ Data could not be saved — phone storage is full. Take a JSON backup from Settings and delete some data.');
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -380,7 +386,7 @@ export default function App() {
           });
           return changed ? { ...st, groups } : st;
         });
-      }, () => setSyncMsg('⚠️ Receipt photos load nahi hui — Firestore rules publish hue hain ya nahi, check karo.'));
+      }, () => setSyncMsg('⚠️ Receipt photos could not be loaded — please check whether the Firestore rules are published.'));
     }).catch(() => {});
     return () => { dead = true; unwatch?.(); };
   }, [cloudUser, activeGroupId]);
@@ -395,7 +401,7 @@ export default function App() {
           const me = { id: uid(), name: myName, upiId: myUpi };
           const members = [me, ...friendNames.map((name) => ({ id: uid(), name, upiId: '' }))];
           const g = emptyGroup({ name: groupName, type: groupType, members });
-          setState((s) => ({ ...s, me, lang: 'hinglish', groups: [g], activeGroupId: g.id }));
+          setState((s) => ({ ...s, me, lang: 'english', groups: [g], activeGroupId: g.id }));
         }}
       />
     );
@@ -451,7 +457,7 @@ export default function App() {
       if (perm === 'granted') {
         try {
           new Notification('RoomMate notifications on 🔔', {
-            body: 'Ab kharcha add ya settle hone par khabar milegi.',
+            body: 'You will now be notified when an expense is added or settled.',
           });
         } catch { /* mobile browsers need a service worker; permission is enough */ }
       }
@@ -467,15 +473,15 @@ export default function App() {
       return;
     }
     if (!cloudUser) {
-      setJoinMsg('Dost ke group me join karne ke liye pehle Settings me Google se sign in karo, phir ye code dalo — group live sync ke saath aa jayega.');
+      setJoinMsg('To join a friend\'s group, first sign in with Google in Settings, then enter this code — the group will arrive with live sync.');
       return;
     }
-    setJoinMsg('☁️ Group dhoondh raha hai…');
+    setJoinMsg('☁️ Looking for the group…');
     try {
       const cloud = cloudRef.current ?? await loadCloud();
       const joined = await cloud.joinByCode(code, cloudUser, state.me);
       if (!joined) {
-        setJoinMsg('Ye invite code nahi mila. Code dobara check karo — dost ko apne app me Google sign in karke group sync karna hoga.');
+        setJoinMsg('This invite code was not found. Please check the code again — your friend must sign in with Google in their app so the group syncs.');
         return;
       }
       syncedRef.current.set(joined.id, JSON.stringify(joined));
@@ -483,7 +489,7 @@ export default function App() {
       setJoinMsg(''); setShowJoin(false); setJoinCode('');
       openGroup(joined.id);
     } catch {
-      setJoinMsg('Join nahi ho paya — internet ya Firestore rules check karo, phir dobara try karo.');
+      setJoinMsg('Could not join — check your internet or the Firestore rules, then try again.');
     }
   };
 
@@ -500,20 +506,20 @@ export default function App() {
   const exportPdf = () => {
     const rows = group.expenses.map((e) =>
       `<tr><td>${new Date(e.createdAt).toLocaleDateString('en-IN')}</td><td>${escHtml(e.desc)}</td>` +
-      `<td>${escHtml(e.category)}</td><td>${escHtml(nameOf(e.payerId))}</td><td style="text-align:right">${formatINR(e.amountPaise)}</td></tr>`).join('');
+      `<td>${escHtml(categoryLabel(e.category))}</td><td>${escHtml(nameOf(e.payerId))}</td><td style="text-align:right">${formatINR(e.amountPaise)}</td></tr>`).join('');
     const balRows = group.members.map((m) =>
       `<tr><td>${escHtml(m.name)}</td><td style="text-align:right">${formatINR(balances[m.id] ?? 0)}</td></tr>`).join('');
     const payRows = payments.map((p) =>
       `<tr><td>${escHtml(nameOf(p.fromId))} → ${escHtml(nameOf(p.toId))}</td><td style="text-align:right">${formatINR(p.amountPaise)}</td></tr>`).join('');
     const w = window.open('', '_blank');
-    if (!w) { window.alert('PDF ke liye browser popup allow karo, phir dobara try karo.'); return; }
+    if (!w) { window.alert('Please allow browser popups for the PDF, then try again.'); return; }
     w.document.write(`<html><head><title>RoomMate — ${escHtml(group.name)}</title>
       <style>body{font-family:system-ui;padding:24px}table{width:100%;border-collapse:collapse;margin:12px 0}
       td,th{border-bottom:1px solid #ddd;padding:8px;text-align:left}</style></head><body>
       <h1>🏠 RoomMate — ${escHtml(group.name)}</h1><p>${escHtml(group.type)} · ${new Date().toLocaleDateString('en-IN')}</p>
-      <h2>Kharche</h2><table><tr><th>Date</th><th>Kharcha</th><th>Category</th><th>Kisne diya</th><th>Amount</th></tr>${rows}</table>
+      <h2>Expenses</h2><table><tr><th>Date</th><th>Expense</th><th>Category</th><th>Paid by</th><th>Amount</th></tr>${rows}</table>
       <h2>Balance</h2><table>${balRows}</table>
-      <h2>Kaun kisko dega</h2><table>${payRows || '<tr><td>Sab settle hai 🎉</td></tr>'}</table>
+      <h2>Who pays whom</h2><table>${payRows || '<tr><td>All settled 🎉</td></tr>'}</table>
       <p>Developer: Rakibul Islam (Rocky) · RoomMate — free &amp; open source</p>
       </body></html>`);
     w.document.close();
@@ -547,7 +553,7 @@ export default function App() {
     const iCat = idx(['category']);
     const iPayer = idx(['paid by', 'payer', 'paidby']);
     const iDate = idx(['date']);
-    if (iDesc < 0 || iAmt < 0) { window.alert('CSV me Description aur Amount columns chahiye.'); return; }
+    if (iDesc < 0 || iAmt < 0) { window.alert('The CSV must have Description and Amount columns.'); return; }
     const imported = [];
     for (const line of lines.slice(1)) {
       const cells = parseLine(line);
@@ -558,7 +564,7 @@ export default function App() {
       const when = iDate >= 0 ? Date.parse(cells[iDate]) : NaN;
       imported.push({
         id: uid(), desc: cells[iDesc],
-        category: CATEGORIES.includes(cells[iCat]) ? cells[iCat] : 'Other',
+        category: CATEGORIES.find((c) => c.id === cells[iCat] || c.label === cells[iCat])?.id ?? 'Other',
         payerId: payer?.id ?? state.me.id, amountPaise, splitType: 'equal',
         shares: splitEqual(amountPaise, group.members.map((m) => m.id)),
         comments: [], createdAt: Number.isNaN(when) ? Date.now() : when,
@@ -567,16 +573,16 @@ export default function App() {
     const fresh = imported.filter((e) => !group.expenses.some((x) =>
       x.desc === e.desc && x.amountPaise === e.amountPaise &&
       x.payerId === e.payerId && Math.abs(x.createdAt - e.createdAt) < 86400000));
-    if (!fresh.length) { window.alert('CSV se koi naya kharcha import nahi hua (duplicate ya kharab rows).'); return; }
+    if (!fresh.length) { window.alert('No new expenses were imported from the CSV (duplicates or invalid rows).'); return; }
     updateGroup((g) => ({ ...g, expenses: [...g.expenses, ...fresh] }));
-    window.alert(`${fresh.length} kharche "${group.name}" me import ho gaye ✅`);
+    window.alert(`${fresh.length} expenses imported into "${group.name}" ✅`);
   };
 
   const shareStandingsWhatsApp = () => {
     const lines = standings.length
       ? standings.map((p) => `${p.fromName} → ${p.toName}: ${formatINR(p.amountPaise)} (${p.groupName})`)
-      : ['Sab settle hai 🎉'];
-    const text = `🏠 RoomMate hisaab\n${lines.join('\n')}`;
+      : ['All settled 🎉'];
+    const text = `🏠 RoomMate accounts\n${lines.join('\n')}`;
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
   };
 
@@ -599,13 +605,13 @@ export default function App() {
     if (!file) return;
     try {
       const restored = parseBackup(await file.text());
-      if (!window.confirm('Backup import karne se is phone ka current RoomMate data replace ho jayega. Pakka?')) return;
+      if (!window.confirm('Importing this backup will replace the current RoomMate data on this phone. Are you sure?')) return;
       setState(() => ({ ...restored,
         settings: { ...DEFAULT_SETTINGS, ...(restored.settings ?? {}),
           notif: { ...DEFAULT_SETTINGS.notif, ...(restored.settings?.notif ?? {}) } } }));
       goTab('home');
-      window.alert('Backup import ho gaya ✅');
-    } catch (err) { window.alert(`Backup import nahi hua: ${err.message}`); }
+      window.alert('Backup imported ✅');
+    } catch (err) { window.alert(`Backup import failed: ${err.message}`); }
   };
   const removeMember = (member) => {
     if ((!isAdmin && !isCreator) || member.id === state.me.id) return;
@@ -629,8 +635,8 @@ export default function App() {
     }));
     setDeleteModal(null);
   };
-  // Group delete ke niyam: (1) sirf creator delete kar sakta hai,
-  // (2) pehle baki sab members remove karna mandatory hai.
+  // Group delete rules: (1) only the creator can delete,
+  // (2) all other members must be removed first.
   const requestDeleteGroup = () => {
     setMenuOpen(false);
     if (!isCreator) { setDeleteModal({ type: 'not-creator' }); return; }
@@ -648,7 +654,7 @@ export default function App() {
     }
     if (cloudUser) {
       loadCloud().then((cloud) => cloud.deleteCloudGroup(group)).catch(() => {
-        setSyncMsg('⚠️ Cloud se group delete nahi ho paya — internet/rules check karo.');
+        setSyncMsg('⚠️ The group could not be deleted from the cloud — check your internet/rules.');
       });
     }
     setState((st) => {
@@ -669,7 +675,7 @@ export default function App() {
   const searchResults = query.trim() ? {
     groups: state.groups.filter((g) => g.name.toLowerCase().includes(query.toLowerCase())),
     expenses: state.groups.flatMap((g) => g.expenses
-      .filter((e) => `${escHtml(e.desc)} ${escHtml(e.category)}`.toLowerCase().includes(query.toLowerCase()))
+      .filter((e) => `${escHtml(e.desc)} ${escHtml(categoryLabel(e.category))}`.toLowerCase().includes(query.toLowerCase()))
       .map((e) => ({ ...e, groupId: g.id, groupName: g.name }))),
   } : { groups: [], expenses: [] };
 
@@ -710,10 +716,10 @@ export default function App() {
 
       {searchOpen && (
         <section className="card search-card">
-          <input autoFocus placeholder="Group ya kharcha khojo…" value={query}
+          <input autoFocus placeholder="Search groups or expenses…" value={query}
             onChange={(e) => setQuery(e.target.value)} />
           {query.trim() && searchResults.groups.length === 0 && searchResults.expenses.length === 0 &&
-            <p className="muted">Kuch nahi mila.</p>}
+            <p className="muted">Nothing found.</p>}
           {searchResults.groups.map((g) => (
             <button key={g.id} className="search-hit" onClick={() => { setSearchOpen(false); openGroup(g.id); }}>
               👥 {g.name} <span className="muted">· {g.members.length} members</span>
@@ -747,14 +753,14 @@ export default function App() {
       {showJoin && (
         <section className="card">
           <h3>👥 Join Group</h3>
-          <label>Invite code dalo
-            <input value={joinCode} autoFocus placeholder="Jaise K7PX2A"
+          <label>Enter invite code
+            <input value={joinCode} autoFocus placeholder="e.g. K7PX2A"
               onChange={(e) => setJoinCode(e.target.value.toUpperCase())} />
           </label>
           {joinMsg && <p className="muted">{joinMsg}</p>}
           <div className="row">
             <button className="ghost" onClick={() => { setShowJoin(false); setJoinMsg(''); }}>Cancel</button>
-            <button className="primary" disabled={!joinCode.trim()} onClick={joinGroup}>Join Karo</button>
+            <button className="primary" disabled={!joinCode.trim()} onClick={joinGroup}>Join</button>
           </div>
         </section>
       )}
@@ -766,7 +772,7 @@ export default function App() {
           <h1 className={`total-balance ${totalBalance >= 0 ? 'pos' : 'neg'}`}>
             {totalBalance >= 0 ? '+' : '−'}{formatINR(Math.abs(totalBalance))} <span className="trend">↗</span>
           </h1>
-          <p className="muted">{totalBalance >= 0 ? t('youReceive') : t('youPay')} · sab groups milakar</p>
+          <p className="muted">{totalBalance >= 0 ? t('youReceive') : t('youPay')} · across all groups</p>
           <span className="pill-badge">✨ {state.groups.length} Active Group{state.groups.length === 1 ? '' : 's'}</span>
 
           <div className="big-actions">
@@ -782,8 +788,8 @@ export default function App() {
             <h2 className="spending-amount">{formatINR(monthSpending)}</h2>
             <p className="muted">
               {monthSpending > 0
-                ? 'Is mahine tumhara hissa, sab groups milakar.'
-                : 'Is mahine abhi kuch add nahi hua.'}
+                ? 'Your share this month, across all groups.'
+                : 'Nothing added yet this month.'}
             </p>
           </section>
 
@@ -791,7 +797,7 @@ export default function App() {
             <section className="card">
               <div className="notif-head">
                 <span className="notif-bell">🔔</span>
-                <strong>Kharcha add ho ya koi paisa wapas kare, tumhe turant khabar milegi</strong>
+                <strong>Get notified instantly when an expense is added or someone pays you back</strong>
               </div>
               <div className="row">
                 <button className="ghost" onClick={() => setSettings({ notifDismissed: true })}>Not now</button>
@@ -829,7 +835,7 @@ export default function App() {
 
           <h2 className="section-title">Recent Standings</h2>
           {standings.length === 0 ? (
-            <section className="card center"><p className="muted">Sabke saath hisaab barabar hai. 🎉</p></section>
+            <section className="card center"><p className="muted">All accounts are settled with everyone. 🎉</p></section>
           ) : (
             <section className="card">
               {standings.slice(0, 8).map((p, i) => (
@@ -852,14 +858,14 @@ export default function App() {
       {tab === 'groups' && !view && (
         <main>
           <h1 className="page-title">Groups</h1>
-          <p className="muted">Har group ka hisaab alag, saaf aur simple.</p>
+          <p className="muted">Every group's accounts — separate, clear and simple.</p>
           {state.groups.map((g) => {
             const bal = groupBalances(g)[state.me.id] ?? 0;
             return (
               <button key={g.id} className="card group-card" onClick={() => openGroup(g.id)}>
                 <span className="group-card-main">
                   <strong className="group-card-name">{g.name}</strong>
-                  <span className="muted">{g.type} · {g.members.length} members · {g.expenses.length} kharche</span>
+                  <span className="muted">{g.type} · {g.members.length} members · {g.expenses.length} expenses</span>
                   <span className="avatar-stack">
                     {g.members.slice(0, 5).map((m) => <Avatar key={m.id} name={m.name} size={30} />)}
                     {g.members.length > 5 && <span className="avatar more">+{g.members.length - 5}</span>}
@@ -867,7 +873,7 @@ export default function App() {
                 </span>
                 <span className={bal >= 0 ? 'pos' : 'neg'}>
                   <strong>{bal >= 0 ? '+' : '−'}{formatINR(Math.abs(bal))}</strong>
-                  <br /><span className="muted small">{bal >= 0 ? 'milna hai' : 'dena hai'}</span>
+                  <br /><span className="muted small">{bal >= 0 ? 'to receive' : 'to pay'}</span>
                 </span>
               </button>
             );
@@ -891,11 +897,11 @@ export default function App() {
                   <button onClick={() => { setShowInviteQr((v) => !v); setMenuOpen(false); }}>📷 Invite QR / Code</button>
                   <button onClick={() => {
                     setMenuOpen(false);
-                    const text = `RoomMate group "${group.name}" join karo, code: ${group.code}`;
+                    const text = `Join my RoomMate group "${group.name}", code: ${group.code}`;
                     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
-                  }}>💬 WhatsApp par invite bhejo</button>
+                  }}>💬 Send invite on WhatsApp</button>
                   <button onClick={() => { setMenuOpen(false); goTab('settings'); }}>ℹ️ About App</button>
-                  {isCreator && <button onClick={requestDeleteGroup}>🗑️ Group delete karo</button>}
+                  {isCreator && <button onClick={requestDeleteGroup}>🗑️ Delete group</button>}
                 </span>
               )}
             </span>
@@ -905,7 +911,7 @@ export default function App() {
             <p className="eyebrow">SPENT THIS MONTH</p>
             <h2 className="spending-amount">{formatINR(groupMonthSpent)}</h2>
             <p className="muted">
-              {group.type} · {t('inviteCode')} <strong>{group.code}</strong> · 👑 Admin: {nameOf(group.adminId)}{isAdmin ? ' (tum)' : ''} · 🏠 Creator: {nameOf(group.creatorId)}{isCreator ? ' (tum)' : ''} · tumhara balance{' '}
+              {group.type} · {t('inviteCode')} <strong>{group.code}</strong> · 👑 Admin: {nameOf(group.adminId)}{isAdmin ? ' (you)' : ''} · 🏠 Creator: {nameOf(group.creatorId)}{isCreator ? ' (you)' : ''} · your balance{' '}
               <strong className={myBalance >= 0 ? 'pos' : 'neg'}>
                 {myBalance >= 0 ? '+' : '−'}{formatINR(Math.abs(myBalance))}
               </strong>
@@ -926,8 +932,8 @@ export default function App() {
             <section className="card">
               <h3>📷 Group Invite QR</h3>
               <QrImage
-                value={`RoomMate group "${group.name}" join karo, invite code: ${group.code}`}
-                label={`Scan karke join karo · Code: ${group.code}`}
+                value={`Join my RoomMate group "${group.name}", invite code: ${group.code}`}
+                label={`Scan to join · Code: ${group.code}`}
               />
             </section>
           )}
@@ -935,7 +941,7 @@ export default function App() {
           {allSettled && <Celebration />}
 
           <div className="segmented" role="tablist">
-            {[['expenses', 'Expenses'], ['ghar', 'Ghar 🏠'], ['analytics', 'Analytics'], ['trip', 'Trip 🎡']].map(([seg, label]) => (
+            {[['expenses', 'Expenses'], ['ghar', 'Household 🏠'], ['analytics', 'Analytics'], ['trip', 'Trip 🎡']].map(([seg, label]) => (
               <button key={seg} role="tab" aria-selected={groupSeg === seg}
                 className={groupSeg === seg ? 'active' : ''} onClick={() => setGroupSeg(seg)}>{label}</button>
             ))}
@@ -946,8 +952,8 @@ export default function App() {
               {group.members.length <= 1 && (
                 <section className="card dashed-card">
                   <span>👤</span>
-                  <span><strong>Is group me abhi sirf tum ho</strong><br />
-                    <span className="muted">Jab baantna ho, doston ko add kar lo.</span></span>
+                  <span><strong>It's just you in this group</strong><br />
+                    <span className="muted">Add friends when you want to split.</span></span>
                   <button className="link-btn"
                     onClick={() => document.getElementById('add-member-input')?.focus()}>Add people</button>
                 </section>
@@ -956,8 +962,8 @@ export default function App() {
               {group.expenses.length === 0 ? (
                 <section className="card empty-state">
                   <div className="empty-icon">🧾</div>
-                  <h3>Hisaab bilkul saaf hai</h3>
-                  <p className="muted">Pehla kharcha add karo, phir dikhega kaun kisko kitna dega.</p>
+                  <h3>The ledger is clean</h3>
+                  <p className="muted">Add the first expense, then see who pays whom and how much.</p>
                   <button className="primary big" onClick={() => openAdd()}>Add first expense</button>
                   <div className="quick-start">
                     <span className="muted">Quick start:</span>
@@ -1024,10 +1030,10 @@ export default function App() {
             <section className="card">
               <h3>{t('categoryWise')}</h3>
               {group.expenses.length === 0
-                ? <p className="muted">Abhi koi kharcha nahi — pehla add karo, analytics apne aap banega.</p>
+                ? <p className="muted">No expenses yet — add the first one and analytics will appear automatically.</p>
                 : categoryTotals(group.expenses).map((c) => (
                   <div className="row" key={c.category}>
-                    <span>{c.category}</span><strong>{formatINR(c.totalPaise)}</strong>
+                    <span>{categoryLabel(c.category)}</span><strong>{formatINR(c.totalPaise)}</strong>
                   </div>
                 ))}
               <h3 style={{ marginTop: 20 }}>Member balances</h3>
@@ -1127,7 +1133,7 @@ export default function App() {
           <section className="card profile-card">
             <Avatar name={state.me.name} size={52} />
             <span className="profile-fields">
-              <input key={state.me.name} aria-label="Tumhara naam" defaultValue={state.me.name}
+              <input key={state.me.name} aria-label="Your name" defaultValue={state.me.name}
                 onBlur={(e) => {
                   const name = e.target.value.trim();
                   if (!name) return;
@@ -1138,7 +1144,7 @@ export default function App() {
                     })),
                   }));
                 }} />
-              <input aria-label="Email" placeholder="tumhara@email.com" defaultValue={settings.email}
+              <input aria-label="Email" placeholder="your@email.com" defaultValue={settings.email}
                 onBlur={(e) => setSettings({ email: e.target.value.trim() })} />
             </span>
           </section>
@@ -1157,15 +1163,15 @@ export default function App() {
                   </span>
                   <button className="ghost" onClick={handleSignOut}>Sign out</button>
                 </div>
-                <p className="muted">{syncMsg || '☁️ Live sync on hai.'}</p>
+                <p className="muted">{syncMsg || '☁️ Live sync is on.'}</p>
               </>
             ) : (
               <>
-                <strong>☁️ Sabke phone par live hisaab</strong>
-                <p className="muted">Google se sign in karo — tumhare groups cloud me sync ho jayenge,
-                  dost invite code se join karke wahi hisaab live dekhenge. Bina sign in ke bhi app pura chalta hai.</p>
+                <strong>☁️ Live accounts on everyone's phone</strong>
+                <p className="muted">Sign in with Google — your groups will sync to the cloud,
+                  and friends can join with the invite code to see the same accounts live. The app also works fully without sign-in.</p>
                 <button className="primary wide" onClick={handleSignIn}>
-                  Google se Sign in karo
+                  Sign in with Google
                 </button>
                 {syncMsg && <p className="muted">{syncMsg}</p>}
               </>
@@ -1184,10 +1190,7 @@ export default function App() {
             <div className="row"><span>💱 Currency</span><strong>₹ INR</strong></div>
             <div className="row">
               <span>🌐 Language</span>
-              <select className="lang-select" value={state.lang} aria-label="Language"
-                onChange={(e) => setState((s) => ({ ...s, lang: e.target.value }))}>
-                {LANGS.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
-              </select>
+              <strong>English</strong>
             </div>
             <div className="row">
               <span>🔊 Sound effects</span>
@@ -1199,16 +1202,16 @@ export default function App() {
           <section className="card">
             {notifPerm !== 'granted' ? (
               <>
-                <strong>Notifications band hain</strong>
-                <p className="muted">Dost kharcha add kare ya settle kare to khabar pao.</p>
+                <strong>Notifications are off</strong>
+                <p className="muted">Get notified when a friend adds an expense or settles up.</p>
                 <button className="primary wide" onClick={requestNotifications}>Turn on notifications</button>
               </>
-            ) : <p>🔔 Notifications on hain.</p>}
+            ) : <p>🔔 Notifications are on.</p>}
             {[
-              ['expenses', '🧾 Expenses', 'Tumse juda kharcha add, change, delete ya comment ho'],
-              ['settlements', '🤝 Settlements', 'Koi tumhe pay kare ya tum pay karo'],
-              ['groups', '👥 Group updates', 'Koi invite se join kare ya trip khatm ho'],
-              ['reminders', '⏰ Reminders', 'Kuch din baad bhi paisa dena baki ho'],
+              ['expenses', '🧾 Expenses', 'An expense involving you is added, changed, deleted or commented on'],
+              ['settlements', '🤝 Settlements', 'Someone pays you, or you pay someone'],
+              ['groups', '👥 Group updates', 'Someone joins by invite, or a trip ends'],
+              ['reminders', '⏰ Reminders', 'Money is still owed after a few days'],
             ].map(([key, label, desc]) => (
               <div className="row" key={key}>
                 <span>{label}<br /><span className="muted small">{desc}</span></span>
@@ -1221,7 +1224,7 @@ export default function App() {
           <p className="eyebrow">PAYMENTS</p>
           <section className="card">
             <strong>📷 UPI ID</strong>
-            <p className="muted">Settle karte waqt dost tumhe seedha pay kar sakenge.</p>
+            <p className="muted">Friends can pay you directly when settling up.</p>
             <input key={state.me.upiId} placeholder="yourname@upi" defaultValue={state.me.upiId}
               onBlur={(e) => {
                 const upiId = e.target.value.trim();
@@ -1234,7 +1237,7 @@ export default function App() {
               }} />
             <button className="settings-row" onClick={shareStandingsWhatsApp}>
               <span>💬 WhatsApp sharing<br />
-                <span className="muted small">Hisaab/standings WhatsApp par bhejo</span></span>
+                <span className="muted small">Send accounts/standings on WhatsApp</span></span>
               <span>›</span>
             </button>
           </section>
@@ -1243,29 +1246,29 @@ export default function App() {
           <section className="card">
             <label className="settings-row file-row">
               <span>⬆️ Import data<br />
-                <span className="muted small">CSV file se kharche "{group.name}" me lao</span></span>
+                <span className="muted small">Import expenses from a CSV file into "{group.name}"</span></span>
               <span>›</span>
               <input type="file" accept=".csv,text/csv" hidden
                 onChange={(e) => { importCsv(e.target.files?.[0]); e.target.value = ''; }} />
             </label>
             <button className="settings-row" onClick={() => exportCsv()}>
-              <span>⬇️ Export CSV<br /><span className="muted small">"{group.name}" ke kharche CSV me</span></span>
+              <span>⬇️ Export CSV<br /><span className="muted small">Expenses of "{group.name}" as CSV</span></span>
               <span>›</span>
             </button>
             <button className="settings-row" onClick={exportPdf}>
-              <span>🖨️ Export PDF / Print<br /><span className="muted small">"{group.name}" ki report</span></span>
+              <span>🖨️ Export PDF / Print<br /><span className="muted small">Report for "{group.name}"</span></span>
               <span>›</span>
             </button>
             <button className="settings-row" onClick={() => exportExcel()}>
-              <span>📗 Export Excel (.xls)<br /><span className="muted small">Kharche, balance, rent ledger, food — Excel/Sheets me khulega</span></span>
+              <span>📗 Export Excel (.xls)<br /><span className="muted small">Expenses, balances, rent ledger, food — opens in Excel/Sheets</span></span>
               <span>›</span>
             </button>
             <button className="settings-row" onClick={exportBackup}>
-              <span>💾 JSON Backup download<br /><span className="muted small">Poora data ek file me — Drive me rakh sakte ho (Drive backup ka substitute)</span></span>
+              <span>💾 JSON Backup download<br /><span className="muted small">All your data in one file — keep it in Drive (a Drive-backup substitute)</span></span>
               <span>›</span>
             </button>
             <label className="settings-row file-row">
-              <span>♻️ JSON Backup import<br /><span className="muted small">Backup file se data wapas lao (current data replace hoga)</span></span>
+              <span>♻️ JSON Backup import<br /><span className="muted small">Restore data from a backup file (replaces current data)</span></span>
               <span>›</span>
               <input type="file" accept=".json,application/json" hidden
                 onChange={(e) => { importBackup(e.target.files?.[0]); e.target.value = ''; }} />
@@ -1275,13 +1278,13 @@ export default function App() {
           <p className="eyebrow">HELP</p>
           <section className="card">
             <a className="settings-row" href="mailto:iamrocky899@gmail.com?subject=RoomMate%20feedback">
-              <span>✉️ Send feedback<br /><span className="muted small">Ideas, requests, kuch bhi</span></span><span>›</span>
+              <span>✉️ Send feedback<br /><span className="muted small">Ideas, requests, anything</span></span><span>›</span>
             </a>
             <button className="settings-row" onClick={() => setHelpModal('privacy')}>
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.3.1</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.4.0</span></span><span>›</span>
             </button>
           </section>
 
@@ -1289,32 +1292,35 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.3.1</p>
-            <p>Roommates, doston aur family ke beech kharcha baantne ka
-              simple app — group banao, kharcha add karo, dekho kaun
-              kisko kitna dega, aur UPI se settle karo.</p>
-            <p><strong>No ads · No limits · Bilkul free</strong></p>
-            <div className="row"><span>👨‍💻 {t('developedBy')}</span><strong>Rakibul Islam (Rocky)</strong></div>
+            <p className="muted">Split Expenses · Version 1.4.0</p>
+            <p>A simple app for splitting expenses between roommates,
+              friends and family — create a group, add expenses, see who
+              pays whom and how much, and settle up with UPI.</p>
+            <p><strong>No ads · No limits · Completely free</strong></p>
+            <div className="developer-badge">
+              <span className="developer-badge-label">👨‍💻 {t('developedBy')}</span>
+              <strong className="developer-name">Rakibul Islam (Rocky)</strong>
+            </div>
             <div className="row"><span>🐙 GitHub</span>
               <a href="https://github.com/iamrocky899-sketch/roommate" target="_blank" rel="noreferrer">
                 iamrocky899-sketch/roommate
               </a>
             </div>
             <div className="row"><span>📜 License</span><strong>MIT — free &amp; open source</strong></div>
-            <p className="muted">Ye app har koi free me use, badal aur baant sakta hai.
+            <p className="muted">Anyone can use, modify and share this app for free.
               Made with ❤️ in Assam, India.</p>
           </section>
 
           <section className="card">
             <button className="danger wide" onClick={() => {
-              if (window.confirm('Pakka? Is phone ka saara RoomMate data (groups, kharche, settings) delete ho jayega.')) {
+              if (window.confirm('Are you sure? All RoomMate data on this phone (groups, expenses, settings) will be deleted.')) {
                 localStorage.removeItem(STORAGE_KEY);
                 localStorage.removeItem('roommate-cloud');
                 window.location.reload();
               }
-            }}>🗑️ Delete data (is phone se)</button>
+            }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="muted small center">RoomMate 1.3.1 · Developer: Rakibul Islam (Rocky)</p>
+          <p className="developer-credit">RoomMate 1.4.0 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 
@@ -1324,83 +1330,83 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}>
             {deleteModal.type === 'not-creator' && (
               <>
-                <h3>🔒 Group delete nahi hoga</h3>
-                <p>Sirf group banane wala hi group delete kar sakta hai.</p>
-                <p className="muted">Is group ke creator <strong>{nameOf(group.creatorId)}</strong> hain.
-                  Baad me add hue members group delete nahi kar sakte.</p>
-                <button className="primary wide" onClick={() => setDeleteModal(null)}>Samajh gaya</button>
+                <h3>🔒 This group cannot be deleted</h3>
+                <p>Only the person who created the group can delete it.</p>
+                <p className="muted">The creator of this group is <strong>{nameOf(group.creatorId)}</strong>.
+                  Members who were added later cannot delete the group.</p>
+                <button className="primary wide" onClick={() => setDeleteModal(null)}>Got it</button>
               </>
             )}
             {deleteModal.type === 'members-remain' && (
               <>
-                <h3>👥 Pehle members remove karo</h3>
-                <p>Group delete karne se pehle sab members ko remove karna zaroori hai.</p>
-                <p className="muted">Abhi ye {membersBlockingDelete(group).length} member(s) group me hain.
-                  Ek-ek karke sabko remove karo — jiska balance baki hai, use pehle settle karna hoga.</p>
+                <h3>👥 Remove the members first</h3>
+                <p>Before deleting the group, all members must be removed.</p>
+                <p className="muted">These {membersBlockingDelete(group).length} member(s) are still in the group.
+                  Remove them one by one — anyone with a pending balance must settle up first.</p>
                 {membersBlockingDelete(group).map((m) => (
                   <div className="row" key={m.id}>
                     <span>{m.name}</span>
                     <strong className={(balances[m.id] ?? 0) === 0 ? 'pos' : 'neg'}>
                       {(balances[m.id] ?? 0) === 0
-                        ? 'Balance saaf ✅'
-                        : `Balance baki: ${formatINR(balances[m.id])}`}
+                        ? 'Balance clear ✅'
+                        : `Balance pending: ${formatINR(balances[m.id])}`}
                     </strong>
                   </div>
                 ))}
-                <button className="primary wide" onClick={goToMembers}>Members remove karne jao</button>
+                <button className="primary wide" onClick={goToMembers}>Go to remove members</button>
                 <button className="ghost wide" onClick={() => setDeleteModal(null)}>Cancel</button>
               </>
             )}
             {deleteModal.type === 'balance' && deleteModal.member && (
               <>
-                <h3>⚖️ Pehle settle karo</h3>
-                <p><strong>{deleteModal.member.name}</strong> ka balance{' '}
-                  <strong>{formatINR(balances[deleteModal.member.id] ?? 0)}</strong> baki hai —
-                  pehle settle karo, tabhi remove hoga. Hisaab adhoora chhodkar
-                  member remove nahi hota.</p>
+                <h3>⚖️ Settle up first</h3>
+                <p><strong>{deleteModal.member.name}</strong> still has a balance of{' '}
+                  <strong>{formatINR(balances[deleteModal.member.id] ?? 0)}</strong> pending —
+                  please settle up first, then they can be removed. A member cannot
+                  be removed with unfinished accounts.</p>
                 <button className="primary wide" onClick={() => {
                   setDeleteModal(null); setTab('groups'); setView('settle');
-                }}>Settle karne jao</button>
+                }}>Go to settle up</button>
                 <button className="ghost wide" onClick={() => setDeleteModal(null)}>Cancel</button>
               </>
             )}
             {deleteModal.type === 'creator-remove' && deleteModal.member && (
               <>
-                <h3>🏠 Creator remove nahi hoga</h3>
-                <p><strong>{deleteModal.member.name}</strong> is group ke creator hain —
-                  creator ko group se remove nahi kiya ja sakta.</p>
-                <button className="primary wide" onClick={() => setDeleteModal(null)}>Samajh gaya</button>
+                <h3>🏠 The creator cannot be removed</h3>
+                <p><strong>{deleteModal.member.name}</strong> is the creator of this group —
+                  the creator cannot be removed from the group.</p>
+                <button className="primary wide" onClick={() => setDeleteModal(null)}>Got it</button>
               </>
             )}
             {deleteModal.type === 'remove-confirm' && deleteModal.member && (
               <>
-                <h3>👤 Member remove karein?</h3>
-                <p><strong>{deleteModal.member.name}</strong> ko "{group.name}" se remove karein?
-                  Purana hisaab history me rahega, lekin unka group access khatm ho jayega.</p>
+                <h3>👤 Remove this member?</h3>
+                <p>Remove <strong>{deleteModal.member.name}</strong> from "{group.name}"?
+                  Past accounts will stay in the history, but their group access will end.</p>
                 <button className="danger wide"
-                  onClick={() => confirmRemoveMember(deleteModal.member)}>Haan, remove karo</button>
+                  onClick={() => confirmRemoveMember(deleteModal.member)}>Yes, remove</button>
                 <button className="ghost wide" onClick={() => setDeleteModal(null)}>Cancel</button>
               </>
             )}
             {deleteModal.type === 'last-group' && (
               <>
-                <h3>🏠 Aakhri group hai</h3>
-                <p>Ye tumhara aakhri group hai — pehle ek aur group banao,
-                  phir ise delete kar sakte ho.</p>
+                <h3>🏠 This is your last group</h3>
+                <p>This is your last group — create another group first,
+                  then you can delete this one.</p>
                 <button className="primary wide" onClick={() => {
                   setDeleteModal(null); setShowNewGroup(true);
-                }}>Naya group banao</button>
+                }}>Create a new group</button>
                 <button className="ghost wide" onClick={() => setDeleteModal(null)}>Cancel</button>
               </>
             )}
             {deleteModal.type === 'confirm' && (
               <>
-                <h3>🗑️ Group delete karein?</h3>
-                <p>"{group.name}" group hamesha ke liye delete ho jayega —
-                  iska saara hisaab, chat aur receipt photos ud jayenge.
-                  Ye wapas nahi aayega.</p>
+                <h3>🗑️ Delete this group?</h3>
+                <p>The group "{group.name}" will be deleted forever —
+                  all its accounts, chat and receipt photos will be gone.
+                  This cannot be undone.</p>
                 <button className="danger wide" onClick={confirmDeleteGroup}>
-                  Haan, group delete karo</button>
+                  Yes, delete the group</button>
                 <button className="ghost wide" onClick={() => setDeleteModal(null)}>Cancel</button>
               </>
             )}
@@ -1416,20 +1422,20 @@ export default function App() {
             {helpModal === 'privacy' ? (
               <>
                 <h3>🛡️ Privacy policy</h3>
-                <p>RoomMate tumhara data bechta nahi hai, ads nahi dikhata,
-                  aur koi analytics tracker nahi hai. Bina Google sign-in ke
-                  data sirf tumhare phone/browser me rehta hai. Sign-in karne
-                  par group ka data Firebase (Google, Mumbai region) par sync
-                  hota hai aur sirf us group ke members ko dikhta hai —
-                  public preview band hai. Receipt photo group ke sab members
-                  ko dikhti hai. UPI payment tumhare apne UPI app se hota hai —
-                  RoomMate tumhara PIN kabhi nahi dekhta aur paisa apne paas
-                  nahi rakhta. Poori jaankari Terms of use ke section 8 me hai.</p>
+                <p>RoomMate does not sell your data, does not show ads,
+                  and has no analytics trackers. Without Google sign-in,
+                  your data stays only on your phone/browser. With sign-in,
+                  group data syncs to Firebase (Google, Mumbai region) and
+                  is visible only to that group's members — there is no
+                  public preview. A receipt photo is visible to all members
+                  of the group. UPI payments happen in your own UPI app —
+                  RoomMate never sees your PIN and never holds your money.
+                  Full details are in section 8 of the Terms of use.</p>
               </>
             ) : (
               <TermsView />
             )}
-            <button className="primary wide" onClick={() => setHelpModal(null)}>Samajh gaya</button>
+            <button className="primary wide" onClick={() => setHelpModal(null)}>Got it</button>
           </section>
         </div>
       )}
@@ -1465,14 +1471,14 @@ function TermsView() {
       <h3>📜 {TERMS_META.title}</h3>
       <p className="muted small">
         Effective: {TERMS_META.effectiveDate} · Version {TERMS_META.version}<br />
-        Developer: {TERMS_META.developer}
+        Developer: <strong className="developer-name-inline">{TERMS_META.developer}</strong>
       </p>
-      <h4>Short me samjho (Hinglish summary)</h4>
+      <h4>Summary (in short)</h4>
       <ul className="terms-list">
-        {TERMS_SUMMARY_HINGLISH.map((line, i) => <li key={i}>{richText(line)}</li>)}
+        {TERMS_SUMMARY.map((line, i) => <li key={i}>{richText(line)}</li>)}
       </ul>
-      <p className="muted small">Neeche poora English text hai — wahi asli agreement hai.
-        Summary aur English text me kabhi farak ho to English text maana jayega.</p>
+      <p className="muted small">The full text below is the actual agreement.
+        If the summary and the full text ever differ, the full text wins.</p>
       {TERMS_SECTIONS.map((section) => (
         <div key={section.heading}>
           <h4>{section.heading}</h4>
@@ -1500,8 +1506,8 @@ function Celebration() {
           <span key={i} style={{ animationDelay: `${i * 0.15}s` }}>{e}</span>
         ))}
       </div>
-      <h3>Sab settle ho gaya! 🎉</h3>
-      <p className="muted">Koi kisi ko kuch nahi dena. Hisaab bilkul saaf hai.</p>
+      <h3>Everything is settled! 🎉</h3>
+      <p className="muted">Nobody owes anything. The accounts are completely clear.</p>
     </section>
   );
 }
@@ -1517,32 +1523,33 @@ function Onboarding({ onDone }) {
     <div className="app onboarding">
       <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
       <h1>RoomMate</h1>
-      <p className="muted">Kharcha baanto, hisaab saaf rakho. No ads, no limits.</p>
-      <label>Tumhara naam
+      <p className="muted">Split expenses, keep accounts clear. No ads, no limits.</p>
+      <label>Your name
         <input value={myName} onChange={(e) => setMyName(e.target.value)} placeholder="Rocky" />
       </label>
-      <label>Tumhari UPI ID (optional)
+      <label>Your UPI ID (optional)
         <input value={myUpi} onChange={(e) => setMyUpi(e.target.value)} placeholder="rocky@okaxis" />
       </label>
-      <label>Group ka naam
-        <input value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder="Hamara Room" />
+      <label>Group name
+        <input value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder="Our Room" />
       </label>
       <label>Group type
         <select value={groupType} onChange={(e) => setGroupType(e.target.value)}>
           {GROUP_TYPES.map((tp) => <option key={tp}>{tp}</option>)}
         </select>
       </label>
-      <label>Doston ke naam (comma se alag karo, app na ho tab bhi chalega)
+      <label>Friends' names (separate with commas; works even if they don't have the app)
         <input value={friends} onChange={(e) => setFriends(e.target.value)} placeholder="Amit, Sana, Rahul" />
       </label>
       <button className="primary wide" disabled={!ready} onClick={() => onDone({
         myName: myName.trim(), myUpi: myUpi.trim(), groupName: groupName.trim(), groupType,
         friendNames: [...new Map(friends.split(',').map((f) => f.trim()).filter(Boolean)
         .map((f) => [f.toLowerCase(), f])).values()],
-      })}>Group Banao</button>
+      })}>Create Group</button>
       <p className="muted small">
-        Data isi phone me save hota hai; Settings me Google sign-in karne par sabke phone par live sync bhi hoga.
+        Data is saved on this phone; sign in with Google in Settings for live sync on everyone's phone.
       </p>
+      <p className="developer-credit">Developed by <strong>Rakibul Islam (Rocky)</strong></p>
     </div>
   );
 }
@@ -1553,8 +1560,8 @@ function NewGroup({ onCreate, onCancel }) {
   const [friends, setFriends] = useState('');
   return (
     <section className="card">
-      <h3>Naya group</h3>
-      <label>Group ka naam
+      <h3>New group</h3>
+      <label>Group name
         <input value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder="Goa Trip" autoFocus />
       </label>
       <label>Group type
@@ -1562,7 +1569,7 @@ function NewGroup({ onCreate, onCancel }) {
           {GROUP_TYPES.map((tp) => <option key={tp}>{tp}</option>)}
         </select>
       </label>
-      <label>Doston ke naam (comma se alag karo)
+      <label>Friends' names (separate with commas)
         <input value={friends} onChange={(e) => setFriends(e.target.value)} placeholder="Amit, Sana" />
       </label>
       <div className="row">
@@ -1571,7 +1578,7 @@ function NewGroup({ onCreate, onCancel }) {
           groupName: groupName.trim(), groupType,
           friendNames: [...new Map(friends.split(',').map((f) => f.trim()).filter(Boolean)
         .map((f) => [f.toLowerCase(), f])).values()],
-        })}>Group Banao</button>
+        })}>Create Group</button>
       </div>
     </section>
   );
@@ -1623,7 +1630,7 @@ function ExpenseRow({ expense: e, nameOf, t, paidByLabel, onDelete, onComment })
       <div className="row">
         <span>
           {e.desc} {e.recurring ? '🔁' : ''}{' '}
-          <span className="muted">· {e.category} · {nameOf(e.payerId)} {paidByLabel}</span>
+          <span className="muted">· {categoryLabel(e.category)} · {nameOf(e.payerId)} {paidByLabel}</span>
           <br />
           <button className="ghost small" onClick={() => setOpen((v) => !v)}>
             💬 {comments.length}
@@ -1644,7 +1651,7 @@ function ExpenseRow({ expense: e, nameOf, t, paidByLabel, onDelete, onComment })
               <img className="receipt-thumb" src={e.receipt} alt={`Receipt: ${e.desc}`} />
             </a>
           ) : e.hasReceipt && (
-            <p className="muted small">🧾 Receipt photo load ho rahi hai — sign in aur internet on rakho, group ke sab members ko dikhegi.</p>
+            <p className="muted small">🧾 Receipt photo is loading — stay signed in with internet on; all group members can see it.</p>
           )}
           {e.items?.length > 0 && (
             <p className="muted small">
@@ -1688,11 +1695,11 @@ function Recurring({ group, nameOf, meId, t, updateGroup }) {
     <section className="card">
       <h3>🔁 {t('recurring')}</h3>
       {recurring.length === 0 && (
-        <p className="muted">Rent, bijli bill jaise har mahine wale kharche yahan lagao — date aate hi apne aap add ho jayenge.</p>
+        <p className="muted">Add monthly expenses like rent and electricity bills here — they will be added automatically on the date.</p>
       )}
       {recurring.map((r) => (
         <div className="row" key={r.id}>
-          <span>{r.desc} <span className="muted">· har mahine ki {r.dayOfMonth} tareekh · {nameOf(r.payerId)}</span></span>
+          <span>{r.desc} <span className="muted">· on day {r.dayOfMonth} every month · {nameOf(r.payerId)}</span></span>
           <span>
             <strong>{formatINR(r.amountPaise)}</strong>{' '}
             <button className="ghost small" aria-label="Delete recurring"
@@ -1701,22 +1708,22 @@ function Recurring({ group, nameOf, meId, t, updateGroup }) {
         </div>
       ))}
       <div className="row">
-        <input placeholder="Rent / Bijli bill" value={desc} onChange={(e) => setDesc(e.target.value)} />
+        <input placeholder="Rent / Electricity bill" value={desc} onChange={(e) => setDesc(e.target.value)} />
         <input placeholder="₹ amount" inputMode="decimal" value={amount}
           onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ''))} />
       </div>
       <div className="row">
         <select value={category} onChange={(e) => setCategory(e.target.value)}>
-          {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
+          {CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
         </select>
         <select value={payerId} onChange={(e) => setPayerId(e.target.value)}>
           {group.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
         </select>
-        <input placeholder="Tareekh (1-28)" inputMode="numeric" value={day}
+        <input placeholder="Day (1-28)" inputMode="numeric" value={day}
           onChange={(e) => setDay(e.target.value.replace(/[^0-9]/g, ''))} />
       </div>
       <button className="primary wide" disabled={!desc.trim() || !(Number(amount) > 0)} onClick={add}>
-        Recurring Lagao
+        Add Recurring Expense
       </button>
     </section>
   );
@@ -1752,7 +1759,7 @@ async function compressReceipt(file) {
 function AddExpense({ members, meId, t, onSave, prefill }) {
   const [amount, setAmount] = useState('');
   const [desc, setDesc] = useState(prefill?.desc ?? '');
-  const [category, setCategory] = useState(prefill?.category ?? CATEGORIES[0]);
+  const [category, setCategory] = useState(prefill?.category ?? CATEGORIES[0].id);
   const [payerId, setPayerId] = useState(meId);
   const [participants, setParticipants] = useState(members.map((m) => m.id));
   const [splitType, setSplitType] = useState('equal');
@@ -1765,8 +1772,8 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
     try {
       const url = await compressReceipt(file);
       setReceipt(url);
-      setReceiptMsg(`🧾 Receipt lag gayi (${Math.round(dataUrlBytes(url) / 1024)} KB) — sign in par group ke sab members ko dikhegi.`);
-    } catch { setReceiptMsg('⚠️ Photo nahi lagi — doosri photo try karo.'); }
+      setReceiptMsg(`🧾 Receipt attached (${Math.round(dataUrlBytes(url) / 1024)} KB) — after sign-in, all group members can see it.`);
+    } catch { setReceiptMsg('⚠️ The photo could not be attached — please try another photo.'); }
   };
 
   const toggle = (id) =>
@@ -1802,8 +1809,8 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
   if (amountPaise > 0 && (splitType === 'items' || participants.length > 0)) {
     try { shares = buildShares(); } catch {
       splitError = splitType === 'exact'
-        ? `Exact shares ka total ${formatINR(amountPaise)} hona chahiye`
-        : 'Percentages ka total 100 hona chahiye';
+        ? `Exact shares must add up to ${formatINR(amountPaise)}`
+        : 'Percentages must add up to 100';
     }
   }
   const ready = amountPaise > 0 && desc.trim() && shares &&
@@ -1828,14 +1835,14 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
               onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ''))} autoFocus />
           </label>
         ) : (
-          <p className="amount-label">₹ {formatINR(amountPaise)} <span className="muted small">(items ka total)</span></p>
+          <p className="amount-label">₹ {formatINR(amountPaise)} <span className="muted small">(items total)</span></p>
         )}
         <label>{t('whatFor')}
-          <input value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="Dinner, sabzi, cab…" />
+          <input value={desc} onChange={(e) => setDesc(e.target.value)} placeholder="Dinner, vegetables, cab…" />
         </label>
         <div className="chips">
           {CATEGORIES.map((c) => (
-            <button key={c} className={category === c ? 'chip active' : 'chip'} onClick={() => setCategory(c)}>{c}</button>
+            <button key={c.id} className={category === c.id ? 'chip active' : 'chip'} onClick={() => setCategory(c.id)}>{c.label}</button>
           ))}
         </div>
         <label>{t('whoPaid')}
@@ -1860,7 +1867,7 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
             {items.map((item) => (
               <div className="item-block" key={item.id}>
                 <div className="row">
-                  <input placeholder="Item ka naam (Pizza, Chai…)" value={item.name}
+                  <input placeholder="Item name (Pizza, Tea…)" value={item.name}
                     onChange={(e) => updateItem(item.id, { name: e.target.value })} />
                   <input placeholder="₹" inputMode="decimal" value={item.amount}
                     onChange={(e) => updateItem(item.id, { amount: e.target.value.replace(/[^0-9.]/g, '') })} />
@@ -1878,10 +1885,10 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
             ))}
             <button className="ghost wide"
               onClick={() => setItems((list) => [...list, { id: uid(), name: '', amount: '', memberIds: members.map((m) => m.id) }])}>
-              + Item add karo
+              + Add item
             </button>
             {itemData.some((it) => it.memberIds.length === 0) && (
-              <p className="neg">Har item ke liye kam se kam ek member chuno.</p>
+              <p className="neg">Choose at least one member for every item.</p>
             )}
             {itemResult && (
               <p className="muted">
@@ -1921,7 +1928,7 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
         {receiptMsg && <p className="muted small">{receiptMsg}</p>}
         {splitError && amountPaise > 0 && <p className="neg">{splitError}</p>}
         {ready && splitType === 'equal' && (
-          <p className="muted">Har ek ka share: {formatINR(Math.round(amountPaise / participants.length))}</p>
+          <p className="muted">Each person's share: {formatINR(Math.round(amountPaise / participants.length))}</p>
         )}
         <button className="primary wide" disabled={!ready} onClick={() => onSave({
           id: uid(), desc: desc.trim(), category, payerId, amountPaise, splitType, shares,
@@ -1960,11 +1967,11 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
   const addRent = () => {
     const amountPaise = toPaiseSafe(rentAmount);
     if (!isValidPeriod(rentPeriod) || amountPaise <= 0) {
-      setRentMsg('Mahina (YYYY-MM) aur sahi rent amount dalo.');
+      setRentMsg('Please enter the month (YYYY-MM) and a valid rent amount.');
       return;
     }
     if (h.rent.some((e) => e.memberId === rentMember && e.period === rentPeriod)) {
-      setRentMsg(`${nameOf(rentMember)} ka ${rentPeriod} rent pehle se laga hai — neeche se payment mark karo ya purana delete karke dobara lagao.`);
+      setRentMsg(`${nameOf(rentMember)}'s rent for ${rentPeriod} is already added — mark the payment below, or delete the old entry and add it again.`);
       return;
     }
     setRentMsg('');
@@ -2018,7 +2025,7 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
     <main>
       <section className="card">
         <h3>🏠 Rent Ledger</h3>
-        {h.rent.length === 0 && <p className="muted">Har member ka mahine ka rent lagao — kaun kitna diya, kitna baki, sab yahan dikhega.</p>}
+        {h.rent.length === 0 && <p className="muted">Add each member's monthly rent — who paid how much and what is pending will all show here.</p>}
         {[...h.rent].sort((a, b) => b.period.localeCompare(a.period)).map((e) => {
           const pending = rentPending(e);
           const status = rentStatus(e);
@@ -2027,11 +2034,11 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
               <div className="row">
                 <span>
                   <strong>{nameOf(e.memberId)}</strong> · {e.period}
-                  <span className="muted small"> · due {e.dueDay} tareekh</span>
+                  <span className="muted small"> · due on day {e.dueDay}</span>
                   <br />
                   <span className={status === 'paid' ? 'pos small' : 'neg small'}>
                     {status === 'paid' ? '✅ Paid' : status === 'partial'
-                      ? `🟡 Partial — ${formatINR(pending)} baki` : `🔴 Pending — ${formatINR(pending)} baki`}
+                      ? `🟡 Partial — ${formatINR(pending)} pending` : `🔴 Pending — ${formatINR(pending)} pending`}
                   </span>
                 </span>
                 <span>
@@ -2048,7 +2055,7 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
                     onChange={(ev) => setPayInputs((p) => ({ ...p, [e.id]: ev.target.value.replace(/[^0-9.]/g, '') }))} />
                   <button className="ghost" disabled={!(toPaiseSafe(payInputs[e.id]) > 0)}
                     onClick={() => payRent(e, false)}>Payment mark</button>
-                  <button className="primary" onClick={() => payRent(e, true)}>Poora paid ✓</button>
+                  <button className="primary" onClick={() => payRent(e, true)}>Mark fully paid ✓</button>
                   {e.memberId !== meId && (
                     <a className="ghost button-link" target="_blank" rel="noreferrer"
                       href={whatsappReminderUrl({
@@ -2068,10 +2075,10 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
               <div className="row" key={m.id}>
                 <span>{m.name}</span>
                 <span className="muted small">
-                  diya {formatINR(summary[m.id].paid)} / {formatINR(summary[m.id].assigned)}
+                  paid {formatINR(summary[m.id].paid)} / {formatINR(summary[m.id].assigned)}
                 </span>
                 <strong className={summary[m.id].pending ? 'neg' : 'pos'}>
-                  {summary[m.id].pending ? `${formatINR(summary[m.id].pending)} baki` : '✅ saaf'}
+                  {summary[m.id].pending ? `${formatINR(summary[m.id].pending)} pending` : '✅ clear'}
                 </strong>
               </div>
             ))}
@@ -2086,12 +2093,12 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
         <div className="row">
           <input placeholder="Rent ₹" inputMode="decimal" value={rentAmount}
             onChange={(e) => setRentAmount(e.target.value.replace(/[^0-9.]/g, ''))} />
-          <input placeholder="Due tareekh" inputMode="numeric" value={rentDue}
+          <input placeholder="Due day" inputMode="numeric" value={rentDue}
             onChange={(e) => setRentDue(e.target.value.replace(/[^0-9]/g, ''))} />
         </div>
         {rentMsg && <p className="neg">{rentMsg}</p>}
         <button className="primary wide" disabled={!(toPaiseSafe(rentAmount) > 0)} onClick={addRent}>
-          Rent Lagao
+          Add Rent
         </button>
       </section>
 
@@ -2106,12 +2113,12 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
         {food.mode === 'fixed' && (
           <>
             <div className="row">
-              <label>Roz ka ₹ / member
+              <label>Daily ₹ / member
                 <input inputMode="decimal" placeholder="100"
                   defaultValue={food.dailyPaise ? food.dailyPaise / 100 : ''}
                   onBlur={(e) => setFood({ dailyPaise: toPaiseSafe(e.target.value) })} />
               </label>
-              <label>Mahina
+              <label>Month
                 <input type="month" value={food.period || monthKey()}
                   onChange={(e) => setFood({ period: e.target.value })} />
               </label>
@@ -2122,10 +2129,10 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
                 <div className="row" key={m.id}>
                   <span>{m.name}
                     <br /><span className="muted small">
-                      hona chahiye {formatINR(row.expected)} · diya {formatINR(row.paid)}
+                      expected {formatINR(row.expected)} · paid {formatINR(row.paid)}
                     </span>
                   </span>
-                  <label className="days-label">din
+                  <label className="days-label">days
                     <input className="inline-input narrow" inputMode="numeric"
                       defaultValue={row.days || ''}
                       onBlur={(e) => setFood({
@@ -2133,7 +2140,7 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
                       })} />
                   </label>
                   <strong className={row.balance >= 0 ? 'pos' : 'neg'}>
-                    {row.balance >= 0 ? `+${formatINR(row.balance)}` : `${formatINR(-row.balance)} baki`}
+                    {row.balance >= 0 ? `+${formatINR(row.balance)}` : `${formatINR(-row.balance)} pending`}
                   </strong>
                   {row.balance < 0 && m.id !== meId && (
                     <a className="ghost small button-link" target="_blank" rel="noreferrer"
@@ -2150,10 +2157,10 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
         {food.mode === 'ondemand' && group.members.map((m) => (
           <div className="row" key={m.id}>
             <span>{m.name}</span>
-            <strong className="pos">diya {formatINR(foodRows[m.id].paid)}</strong>
+            <strong className="pos">paid {formatINR(foodRows[m.id].paid)}</strong>
           </div>
         ))}
-        <h4>Contribution add karo</h4>
+        <h4>Add a contribution</h4>
         <div className="row">
           <select value={foodMember} onChange={(e) => setFoodMember(e.target.value)}>
             {group.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
@@ -2161,10 +2168,10 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
           <input placeholder="₹ amount" inputMode="decimal" value={foodAmount}
             onChange={(e) => setFoodAmount(e.target.value.replace(/[^0-9.]/g, ''))} />
         </div>
-        <input placeholder="Note (optional) — sabzi, doodh…" value={foodNote}
+        <input placeholder="Note (optional) — vegetables, milk…" value={foodNote}
           onChange={(e) => setFoodNote(e.target.value)} />
         <button className="primary wide" disabled={!(toPaiseSafe(foodAmount) > 0)} onClick={addContribution}>
-          Contribution Add Karo
+          Add Contribution
         </button>
         {food.contributions.length > 0 && (
           <>
@@ -2185,7 +2192,7 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
 
       <section className="card">
         <h3>🛒 Grocery List</h3>
-        {h.grocery.length === 0 && <p className="muted">Kya lana hai, yahan likho — jo le aaye, tick kar do.</p>}
+        {h.grocery.length === 0 && <p className="muted">Write what needs to be bought here — tick it off when someone brings it.</p>}
         {h.grocery.map((item) => (
           <div className="household-block" key={item.id}>
             <div className="row">
@@ -2198,8 +2205,8 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
                 <span className={item.done ? 'done-text' : ''}>
                   {item.name}{item.qty ? ` · ${item.qty}` : ''}
                   <br /><span className="muted small">
-                    {nameOf(item.addedBy)} ne likha{item.done && item.boughtBy ? ` · ${nameOf(item.boughtBy)} le aaya` : ''}
-                    {item.expenseAdded ? ' · kharcha add ho gaya ✅' : ''}
+                    added by {nameOf(item.addedBy)}{item.done && item.boughtBy ? ` · bought by ${nameOf(item.boughtBy)}` : ''}
+                    {item.expenseAdded ? ' · expense added ✅' : ''}
                   </span>
                 </span>
               </label>
@@ -2208,18 +2215,18 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
             </div>
             {item.done && !item.expenseAdded && (
               <div className="row">
-                <input placeholder="Kitne ka aaya ₹" inputMode="decimal" value={convertInputs[item.id] ?? ''}
+                <input placeholder="How much did it cost ₹" inputMode="decimal" value={convertInputs[item.id] ?? ''}
                   onChange={(e) => setConvertInputs((p) => ({ ...p, [item.id]: e.target.value.replace(/[^0-9.]/g, '') }))} />
                 <button className="ghost" disabled={!(toPaiseSafe(convertInputs[item.id]) > 0)}
                   onClick={() => onConvertGrocery(item, toPaiseSafe(convertInputs[item.id]))}>
-                  Kharcha banao (sab me baanto)
+                  Create expense (split with everyone)
                 </button>
               </div>
             )}
           </div>
         ))}
         <div className="row">
-          <input placeholder="Item — Atta, doodh, sabzi…" value={gName} onChange={(e) => setGName(e.target.value)}
+          <input placeholder="Item — flour, milk, vegetables…" value={gName} onChange={(e) => setGName(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter') addGrocery(); }} />
           <input placeholder="Qty — 5 kg" value={gQty} onChange={(e) => setGQty(e.target.value)} />
           <button className="primary" disabled={!gName.trim()} onClick={addGrocery}>Add</button>
@@ -2227,7 +2234,7 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
         {h.grocery.some((x) => x.done) && (
           <button className="ghost wide"
             onClick={() => setHousehold({ grocery: h.grocery.filter((x) => !x.done) })}>
-            Tick kiye hue saaf karo
+            Clear ticked items
           </button>
         )}
       </section>
@@ -2272,19 +2279,19 @@ function Trip({ group, meId, nameOf, t, allSettled, onChat }) {
         <h3>🎡 {t('wheel')}</h3>
         <div className={`wheel ${spinning ? 'spinning' : ''}`}>{wheelName || '?'}</div>
         <button className="primary wide" disabled={spinning} onClick={spin}>{t('spin')}</button>
-        {wheelName && !spinning && <p className="muted">Agla kharcha <strong>{wheelName}</strong> dega! 😄</p>}
+        {wheelName && !spinning && <p className="muted"><strong>{wheelName}</strong> pays next! 😄</p>}
       </section>
 
       <section className="card">
         <h3>{t('awards')}</h3>
-        {!awards ? <p className="muted">Pehla kharcha add karo, awards apne aap banenge.</p> : (
+        {!awards ? <p className="muted">Add the first expense and awards will appear automatically.</p> : (
           <>
             <div className="row"><span>💰 Top payer</span>
               <strong>{nameOf(awards.topPayer.memberId)} · {formatINR(awards.topPayer.amountPaise)}</strong></div>
             <div className="row"><span>🎉 Most generous (treats)</span>
               <strong>{awards.mostGenerous
                 ? `${nameOf(awards.mostGenerous.memberId)} · ${formatINR(awards.mostGenerous.amountPaise)}`
-                : 'Abhi koi treat nahi'}</strong></div>
+                : 'No treats yet'}</strong></div>
             <div className="row"><span>🧾 Biggest bill</span>
               <strong>{awards.biggestBill.desc} · {formatINR(awards.biggestBill.amountPaise)}</strong></div>
           </>
@@ -2293,7 +2300,7 @@ function Trip({ group, meId, nameOf, t, allSettled, onChat }) {
 
       <section className="card">
         <h3>💬 {t('chat')}</h3>
-        {chat.length === 0 && <p className="muted">Pehla message bhejo!</p>}
+        {chat.length === 0 && <p className="muted">Send the first message!</p>}
         <div className="chat-list">
           {chat.map((msg) => (
             <div key={msg.id} className={`chat-msg ${msg.authorId === meId ? 'mine' : ''}`}>
@@ -2306,7 +2313,7 @@ function Trip({ group, meId, nameOf, t, allSettled, onChat }) {
           ))}
         </div>
         <div className="row">
-          <input placeholder="Message likho…" value={text} onChange={(e) => setText(e.target.value)}
+          <input placeholder="Write a message…" value={text} onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && text.trim()) { onChat(text.trim()); setText(''); } }} />
           <button className="primary" disabled={!text.trim()}
             onClick={() => { onChat(text.trim()); setText(''); }}>{t('send')}</button>
@@ -2322,28 +2329,28 @@ function Activity({ groups, meId, t }) {
     const nameOf = (id) => group.members.find((m) => m.id === id)?.name ?? '—';
     for (const e of group.expenses) {
       events.push({ id: `e-${group.id}-${e.id}`, at: e.createdAt, icon: e.recurring ? '🔁' : '🧾',
-        text: `${escHtml(nameOf(e.payerId))} ne "${escHtml(e.desc)}" ke ${formatINR(e.amountPaise)} diye`, groupName: group.name });
+        text: `${escHtml(nameOf(e.payerId))} paid ${formatINR(e.amountPaise)} for "${escHtml(e.desc)}"`, groupName: group.name });
       for (const c of e.comments ?? []) {
         events.push({ id: `c-${group.id}-${c.id}`, at: c.createdAt, icon: '💬',
-          text: `${nameOf(c.authorId)} ne "${escHtml(e.desc)}" par comment kiya: ${c.text}`, groupName: group.name });
+          text: `${nameOf(c.authorId)} commented on "${escHtml(e.desc)}": ${c.text}`, groupName: group.name });
       }
     }
     for (const st of group.settlements) {
       events.push({ id: `s-${group.id}-${st.id}`, at: st.createdAt, icon: '✅',
-        text: `${nameOf(st.fromId)} ne ${nameOf(st.toId)} ko ${formatINR(st.amountPaise)} settle kiye`, groupName: group.name });
+        text: `${nameOf(st.fromId)} settled ${formatINR(st.amountPaise)} with ${nameOf(st.toId)}`, groupName: group.name });
     }
     const hh = group.household ?? {};
     for (const r of hh.rent ?? []) {
       events.push({ id: `r-${group.id}-${r.id}`, at: r.createdAt ?? 0, icon: '🏠',
-        text: `${nameOf(r.memberId)} ka ${r.period} rent ${formatINR(r.amountPaise)} laga`, groupName: group.name });
+        text: `${nameOf(r.memberId)}'s rent for ${r.period} was added: ${formatINR(r.amountPaise)}`, groupName: group.name });
     }
     for (const c of hh.food?.contributions ?? []) {
       events.push({ id: `f-${group.id}-${c.id}`, at: c.createdAt, icon: '🍲',
-        text: `${nameOf(c.memberId)} ne food me ${formatINR(c.amountPaise)} diye`, groupName: group.name });
+        text: `${nameOf(c.memberId)} contributed ${formatINR(c.amountPaise)} for food`, groupName: group.name });
     }
     for (const item of hh.grocery ?? []) {
       events.push({ id: `g-${group.id}-${item.id}`, at: item.createdAt ?? 0, icon: '🛒',
-        text: `${nameOf(item.addedBy)} ne grocery list me "${item.name}" likha`, groupName: group.name });
+        text: `${nameOf(item.addedBy)} added "${item.name}" to the grocery list`, groupName: group.name });
     }
     for (const msg of group.chat ?? []) {
       events.push({ id: `m-${group.id}-${msg.id}`, at: msg.createdAt, icon: '💬',
@@ -2354,12 +2361,12 @@ function Activity({ groups, meId, t }) {
   return (
     <main>
       <h1 className="page-title big">{t('activity')}</h1>
-      <p className="muted">Sab groups ke kharche, settle aur baatein — ek timeline me.</p>
+      <p className="muted">Expenses, settlements and updates from all groups — in one timeline.</p>
       {events.length === 0 ? (
         <section className="empty-state plain">
           <div className="empty-icon">🗂️</div>
-          <h3>Abhi koi activity nahi</h3>
-          <p className="muted">Kharcha add karo ya settle karo, timeline yahan dikhegi.</p>
+          <h3>No activity yet</h3>
+          <p className="muted">Add an expense or settle up, and the timeline will show here.</p>
         </section>
       ) : (
         <section className="card">
@@ -2406,7 +2413,7 @@ function SettleRow({ payment, fromName, toName, toUpi, onUpiSave, onDone }) {
         <strong>{formatINR(payment.amountPaise)}</strong>
       </div>
       <div className="row">
-        <input placeholder={`${toName} ki UPI ID`} value={upi}
+        <input placeholder={`${toName}'s UPI ID`} value={upi}
           onChange={(e) => setUpi(e.target.value)} onBlur={() => onUpiSave(upi.trim())} />
         <input placeholder="Partial ₹ (optional)" inputMode="decimal" value={partial}
           onChange={(e) => setPartial(e.target.value.replace(/[^0-9.]/g, ''))} />
@@ -2414,21 +2421,21 @@ function SettleRow({ payment, fromName, toName, toUpi, onUpiSave, onDone }) {
       <div className="row">
         <a className={`primary button-link ${upi.trim() ? '' : 'disabled'}`}
           href={upi.trim() ? upiLink({ upiId: upi.trim(), name: toName, amountPaise: payAmount }) : undefined}>
-          UPI se {formatINR(payAmount)} bhejo
+          Pay {formatINR(payAmount)} with UPI
         </a>
-        <button className="ghost" disabled={payAmount <= 0} onClick={() => onDone(payAmount)}>Paid mark karo</button>
+        <button className="ghost" disabled={payAmount <= 0} onClick={() => onDone(payAmount)}>Mark as paid</button>
       </div>
       {upi.trim() && (
         <div className="row">
           <button className="ghost wide" onClick={() => setShowQr((v) => !v)}>
-            {showQr ? 'QR chhupao' : '📷 QR dikhao — scan karke pay karo'}
+            {showQr ? 'Hide QR' : '📷 Show QR — scan to pay'}
           </button>
         </div>
       )}
       {showQr && upi.trim() && (
         <QrImage
           value={upiLink({ upiId: upi.trim(), name: toName, amountPaise: payAmount })}
-          label={`${toName} ko ${formatINR(payAmount)} — kisi bhi UPI app se scan karo`}
+          label={`${formatINR(payAmount)} to ${toName} — scan with any UPI app`}
         />
       )}
     </div>

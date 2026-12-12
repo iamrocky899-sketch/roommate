@@ -4,22 +4,22 @@
 export const TERMS_META = {
   title: 'RoomMate — Terms & Conditions',
   effectiveDate: '12 December 2026',
-  version: '1.3.1',
+  version: '1.4.0',
   developer: 'Rakibul Islam (Rocky)',
   contact: 'https://github.com/iamrocky899-sketch/roommate',
 };
 
-// Short Hinglish summary shown at the top. The full English text below it
-// is the actual agreement; if the two ever differ, the English text wins.
-export const TERMS_SUMMARY_HINGLISH = [
-  'RoomMate bilkul free aur open-source (MIT) hai — koi ads nahi, koi charge nahi.',
-  'Ye sirf hisaab-kitab ka tool hai. Paisa RoomMate ke paas kabhi nahi aata — UPI payment tumhare apne UPI app se hota hai. Pay karne se pehle amount aur naam khud check karo.',
-  '**Kisi bhi financial len-den, nuksaan, galat payment, fraud ya members ke beech paise ke jhagde me developer (Rakibul Islam / Rocky) ka koi role nahi hai aur koi zimmedari nahi hai. Saara len-den users ke beech seedha unke apne UPI/bank se hota hai — paisa app ya developer ke paas kabhi aata-jata nahi.**',
-  'Google sign-in optional hai. Bina sign-in data sirf tumhare phone me rehta hai; sign-in karne par group ka data Firebase (Google) par sync hota hai aur sirf group members ko dikhta hai.',
-  'Receipt photo group ke sab members ko dikhti hai — koi sensitive document (Aadhaar, bank paper wagera) upload mat karo.',
-  'Invite code jise doge, wo group me aa sakta hai — code soch-samajh kar share karo.',
-  'Group sirf banane wala (creator) delete kar sakta hai, wo bhi sab members ko remove karne ke baad. Delete hua data wapas nahi aayega, isliye apna backup (Export) khud rakho.',
-  'App "jaisa hai" waisa milta hai, bina warranty ke. Members ke beech ke jhagde/payment ki zimmedari developer ki nahi hai.',
+// Short English summary shown at the top. The full text below it is the
+// actual agreement; if the two ever differ, the full text wins.
+export const TERMS_SUMMARY = [
+  'RoomMate is completely free and open source (MIT) — no ads, no charges.',
+  'It is only a record-keeping tool. Money never comes to RoomMate — UPI payments happen in your own UPI app. Check the amount and name yourself before paying.',
+  '**The developer (Rakibul Islam / Rocky) has no role in, and no responsibility for, any financial transaction, loss, wrong payment, fraud, or money dispute between members. All payments happen directly between users through their own UPI/bank accounts — money never passes through the app or the developer.**',
+  'Google sign-in is optional. Without sign-in, data stays only on your phone; with sign-in, group data syncs to Firebase (Google) and is visible only to group members.',
+  'A receipt photo is visible to all members of the group — do not upload sensitive documents (Aadhaar, bank papers, etc.).',
+  'Anyone you give the invite code to can join the group — share the code carefully.',
+  'Only the group creator can delete the group, and only after removing all members. Deleted data cannot be recovered, so keep your own backup (Export).',
+  'The app is provided "as is", without warranty. The developer is not responsible for disputes or payments between members.',
 ];
 
 export const TERMS_SECTIONS = [

@@ -8,7 +8,7 @@ import {
 import { formatINR } from './money.js';
 
 const group = () => normalizeGroup({
-  id: 'g1', name: 'Hamara Room', type: 'Flat', code: 'ABC123',
+  id: 'g1', name: 'Our Room', type: 'Flat', code: 'ABC123',
   members: [{ id: 'a', name: 'Rocky' }, { id: 'b', name: 'Amit' }],
   expenses: [], settlements: [],
   household: {
@@ -26,7 +26,7 @@ const group = () => normalizeGroup({
         { id: 'c3', memberId: 'b', amountPaise: 99900, period: '2026-11', createdAt: 3 },
       ],
     },
-    grocery: [{ id: 'i1', name: 'Atta', qty: '5kg', addedBy: 'a', done: false }],
+    grocery: [{ id: 'i1', name: 'Flour', qty: '5kg', addedBy: 'a', done: false }],
   },
 }, 'a');
 
@@ -77,7 +77,7 @@ test('pendingDues combines rent + food deficit, biggest first', () => {
 
 test('whatsapp reminder url encodes text', () => {
   const url = whatsappReminderUrl({
-    name: 'Amit Kumar', amountText: '₹3,000', what: 'rent (2026-12)', groupName: 'Hamara Room',
+    name: 'Amit Kumar', amountText: '₹3,000', what: 'rent (2026-12)', groupName: 'Our Room',
   });
   assert.ok(url.startsWith('https://wa.me/?text='));
   assert.ok(decodeURIComponent(url).includes('Amit Kumar'));
@@ -107,6 +107,7 @@ test('backup round-trip and validation', () => {
   const restored = parseBackup(makeBackup(state));
   assert.equal(restored.groups[0].household.rent.length, 3);
   assert.equal(restored.activeGroupId, 'g1');
+  assert.equal(restored.lang, 'english'); // saved 'hindi' migrates to English
   assert.throws(() => parseBackup('not json'));
   assert.throws(() => parseBackup('{"app":"other"}'));
   assert.throws(() => parseBackup(JSON.stringify({ me: { id: 'a' }, groups: [{ id: 'g', members: [] }] })));
@@ -116,7 +117,7 @@ test('backup round-trip and validation', () => {
 
 test('creator tracking: new, legacy migration, delete blockers', async () => {
   const { isGroupCreator, membersBlockingDelete } = await import('./household.js');
-  // Naya group: creatorId/creatorUid saath aaye to wahi rahe.
+  // New group: creatorId/creatorUid stay as provided.
   const g = normalizeGroup({
     id: 'g', adminId: 'a', creatorId: 'a', creatorUid: 'uid-a',
     members: [{ id: 'a', name: 'Rocky', uid: 'uid-a' }, { id: 'b', name: 'Amit', uid: 'uid-b' }],
@@ -124,11 +125,11 @@ test('creator tracking: new, legacy migration, delete blockers', async () => {
   assert.equal(g.creatorId, 'a');
   assert.equal(g.creatorUid, 'uid-a');
   assert.ok(isGroupCreator(g, 'a', null));
-  assert.ok(isGroupCreator(g, 'dusra-local-id', 'uid-a')); // dusra phone, uid match
-  assert.ok(!isGroupCreator(g, 'b', 'uid-b')); // baad me add hua member
+  assert.ok(isGroupCreator(g, 'other-local-id', 'uid-a')); // other phone, uid match
+  assert.ok(!isGroupCreator(g, 'b', 'uid-b')); // member added later
   assert.deepEqual(membersBlockingDelete(g).map((m) => m.id), ['b']);
 
-  // Purana group bina creator fields: admin hi creator, uid member se mile.
+  // Older group without creator fields: admin is creator, uid from member.
   const legacy = normalizeGroup({
     id: 'g2', adminId: 'b',
     members: [{ id: 'a', name: 'Rocky' }, { id: 'b', name: 'Amit', uid: 'uid-b' }],
@@ -137,7 +138,7 @@ test('creator tracking: new, legacy migration, delete blockers', async () => {
   assert.equal(legacy.creatorUid, 'uid-b');
   assert.ok(!isGroupCreator(legacy, 'a', null));
 
-  // Admin bhi na ho/member na ho: pehla member creator.
+  // No valid admin/member: first member is creator.
   const noAdmin = normalizeGroup({
     id: 'g3', adminId: 'boss',
     members: [{ id: 'a', name: 'Rocky' }, { id: 'b', name: 'Amit' }],
@@ -145,7 +146,7 @@ test('creator tracking: new, legacy migration, delete blockers', async () => {
   assert.equal(noAdmin.creatorId, 'a');
   assert.equal(noAdmin.creatorUid, null);
 
-  // Creator akela reh jaye to delete blockers khaali.
+  // Creator alone: no delete blockers.
   const solo = normalizeGroup({
     id: 'g4', creatorId: 'a', members: [{ id: 'a', name: 'Rocky' }],
   });

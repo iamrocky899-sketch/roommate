@@ -1,139 +1,149 @@
 # RoomMate — Split Expenses (Free & Open Source)
 
-**Har koi free me use kar sakta hai.** Roommates, doston aur family ke
-beech kharcha baantne ka simple app — group banao, kharcha add karo,
-dekho kaun kisko kitna dega, aur UPI se settle karo. No ads, no limits.
+**Free for everyone to use.** A simple app for splitting expenses between
+roommates, friends and family — create a group, add expenses, see who pays
+whom and how much, and settle up with UPI. No ads, no limits.
+
+**Developed by Rakibul Islam (Rocky)**
 
 ![RoomMate Interface](docs/interface.png)
 
 ## Features
 
-- Multiple groups + switcher, doston ko sirf naam se add karna, invite code
+- Multiple groups + switcher, add friends by name only, invite code
 - 5 split types: Equal, Exact amount, Percentage, Item-by-item, My Treat
-- Balance card + debt simplification (sabse kam payments)
-- UPI settle-up (GPay/PhonePe/Paytm), partial payment, Undo
+- Balance card + debt simplification (fewest payments)
+- UPI settle-up (GPay/PhonePe/Paytm), partial payment, Undo, payment QR
 - Expense comments + activity feed
-- Recurring kharche (rent/bijli) — date aate hi apne aap add
+- Recurring expenses (rent/electricity) — added automatically on the date
 - Trip tab: group chat, who-pays-next wheel, awards, settle celebration
-- 3 languages: Hinglish / हिंदी / বাংলা
-- Category-wise kharcha insights, CSV + PDF export
-- **Ghar 🏠 module** (purane RoomMate MD se): rent ledger (mahine-wise,
-  partial/paid, pending summary), food contribution (fixed-daily ₹/din
-  ya on-demand), grocery list (tick karke kharcha banao), receipt photo
-  attach (group ke sab members ko dikhti hai), WhatsApp payment reminders, Home par Pending Dues card
-- Admin role: group banane wala admin — member remove
-- Group delete sirf **creator** kar sakta hai (baad me add hua member nahi);
-  delete se pehle baki **sab members remove karna mandatory** hai — popup
-  remaining members dikhata hai, balance baki ho to pehle settle karna hoga
-- Excel (.xls) export + JSON backup export/import (Drive me rakh sakte ho)
+- English-only interface
+- Category-wise spending insights, CSV + PDF + Excel export
+- **Household 🏠 tab**: rent ledger (month-wise, partial/paid, pending
+  summary), food contribution (fixed-daily ₹/day or on-demand), grocery
+  list (tick to create an expense), receipt photo attach (visible to all
+  group members), WhatsApp payment reminders, Pending Dues card on Home
+- Admin role: the group creator is admin and can remove members
+- Only the group **creator** can delete the group (members added later
+  cannot); before deleting, **all other members must be removed** — a
+  popup lists the remaining members, and anyone with a pending balance
+  must settle up first
+- Excel (.xls) export + JSON backup export/import (keep it in Drive)
+- Terms & Conditions in the app (Settings → Help → Terms of use) and in
+  [TERMS.md](TERMS.md)
 - Lightweight, dark/light/system theme
-- Paise ka hisaab integer paise me, unit tests ke saath
+- Money is handled in integer paise, with unit tests
 
-## Free me chalao
+## Run it for free
 
 ```bash
 npm install
 npm run dev
 ```
 
-Browser me khul jayega. Data phone me save hota hai; Settings me
-Google sign-in karne par Firebase se sabke phone par live sync hota hai.
+It opens in the browser. Data is saved on the phone; sign in with Google
+in Settings for live sync on everyone's phone through Firebase.
 
 ## License
 
-MIT — free hai, use karo, badlo, baanto. Bas license notice rakho.
+MIT — free to use, modify and share. Just keep the license notice.
 
 ---
 
-## Abhi kya bana hai (v1.2.0)
+## What is built so far (v1.4.0)
 
-- Onboarding: naam + UPI ID, 2-step group create, doston ko naam se add
-- Invite code + WhatsApp invite share
-- Kharcha add: amount-first form, category chips, payer select,
-  participants select, equal / exact ₹ / percentage % / My Treat split
-- Category-wise kharcha insights + CSV export
-- Balance card: "Tumhe milna hai / dena hai"
-- Debt simplification: kaun kisko kitna dega, sabse kam payments me
-- Settle up: UPI deep link (GPay/PhonePe/Paytm amount bhara khulta hai),
-  partial payment, Paid mark, Undo
-- Members list with per-member balance aur UPI ID
-- Data abhi browser/phone ke localStorage me save hota hai
-- Paise ka hisaab integer paise me, unit tests ke saath (`npm test`)
+- Onboarding: name + UPI ID, group creation, add friends by name
+- Invite code + WhatsApp invite share + invite QR
+- Add expense: amount-first form, category chips, payer select,
+  participants select, equal / exact ₹ / percentage % / item-by-item /
+  My Treat split, receipt photo
+- Category-wise spending insights + CSV/PDF/Excel export
+- Balance card: "You will receive / You have to pay"
+- Debt simplification: who pays whom, in the fewest payments
+- Settle up: UPI deep link (GPay/PhonePe/Paytm opens with the amount
+  filled in), payment QR, partial payment, mark as paid, Undo
+- Members list with per-member balance and UPI ID
+- Household tab: rent ledger, food contributions, grocery list
+- Google sign-in + Firebase live sync, shared receipt photos
+- English-only interface; highlighted developer credit
+- Data is saved in the browser/phone localStorage, and syncs to
+  Firestore when signed in
+- Money is handled in integer paise, with unit tests (`npm test`)
 
-## Chalana kaise hai
+## How to run
 
 ```bash
 npm install
-npm run dev     # browser me khulega
-npm test        # money engine tests
+npm run dev     # opens in the browser
+npm test        # money/household/receipts tests
 npm run build   # production build (dist/)
 ```
 
-Phone par try karne ke liye `npm run dev -- --host` chalao aur
-computer ke IP se phone browser me kholo.
+To try it on a phone, run `npm run dev -- --host` and open the
+computer's IP address in the phone browser.
 
 ## Tech stack
 
-- React + Vite (Rocky ka existing stack), plain CSS, dark/light theme
+- React + Vite, plain CSS, dark/light theme
 - `src/lib/money.js` — split/balance/settle/UPI engine, tested
 - `src/lib/household.js` — rent/food/grocery/backup logic, tested
 - `src/lib/cloud.js` — Firebase Auth + Firestore live sync (lazy-loaded)
-- Aage: Capacitor se Android APK, Play Store release
+- Next: Capacitor Android APK, Play Store release
 
-## Roadmap (spec: RoomMate_SplitSimple_Style_Spec.md)
+## Roadmap
 
 1. ✅ Account + multiple groups (local version)
-2. ✅ Kharcha equal/exact/percentage/item-by-item/My Treat split
-3. ✅ Balance + Settle/UPI (partial + undo sahit)
-4. ✅ Firebase login + multi-phone sync, invite code se join
+2. ✅ Equal/exact/percentage/item-by-item/My Treat expense splits
+3. ✅ Balance + Settle/UPI (including partial + undo)
+4. ✅ Firebase login + multi-phone sync, join by invite code
 5. ✅ Comments, activity feed
-6. ✅ Recurring rent/bijli, PDF export, insights + CSV
-7. ✅ Trip chat, wheel, awards, celebration (stickers baki)
-8. ✅ Hinglish/हिंदी/বাংলা (aur languages + receipt AI scan baki)
+6. ✅ Recurring rent/electricity, PDF export, insights + CSV
+7. ✅ Trip chat, wheel, awards, celebration (stickers pending)
+8. ✅ English-only interface, Terms & Conditions
 9. ⏳ Capacitor Android build, Play Store release
 
-## Privacy rules (SplitSimple se better)
+## Privacy rules
 
-- Public preview hamesha OFF
-- Analytics off ka switch milega
-- Account delete = data sach me delete
-- UPI PIN app kabhi nahi dekhega, paisa hold nahi hoga
+- No public preview of groups, ever
+- No ads, no analytics trackers
+- Group data and receipt photos are visible only to group members
+- The app never sees your UPI PIN and never holds money
 
 ## ☁️ Live sync (v1.1.0)
 
-Settings me **Google se sign in** karo — groups Firebase (project
-`roommate-98e3a`, free Spark plan) me live sync ho jate hain. Dost
-**invite code** se join karke wahi hisaab apne phone par live dekhta hai.
-Bina sign in ke app pura local chalta hai (offline bhi).
+Sign in with **Google** in Settings — groups sync live to Firebase
+(project `roommate-98e3a`, free Spark plan). Friends join with the
+**invite code** and see the same accounts live on their phone. Without
+sign-in, the app works fully locally (including offline).
 
-**Ek baar ke setup steps (developer ke liye):**
+**One-time setup steps (for the developer):**
 
-1. Firebase Console → Firestore Database → **Rules** me repo ki
-   `firestore.rules` file paste karke **Publish** karo (production mode
-   locked hota hai, bina rules ke sync nahi hoga).
-2. Firebase Console → Authentication → Settings → **Authorized domains**
-   me `iamrocky899-sketch.github.io` add karo, warna GitHub Pages par
-   Google sign-in block hoga.
+1. In Firebase Console → Firestore Database → **Rules**, paste the
+   repo's `firestore.rules` file and **Publish** it (production mode is
+   locked; sync will not work without the rules).
+2. In Firebase Console → Authentication → Settings → **Authorized
+   domains**, add `iamrocky899-sketch.github.io`, otherwise Google
+   sign-in will be blocked on GitHub Pages.
 
-## 🏠 Ghar module (v1.2.0)
+## 🏠 Household tab (v1.2.0)
 
-Group ke andar **Ghar** tab: rent ledger (member × mahina, partial
-payment, WhatsApp reminder), food contribution (fixed-daily ya
-on-demand, expected vs paid), grocery list (done tick → kharcha
-banao). Kharche me receipt photo attach hoti hai (compress karke,
-~120KB). Home par **Pending Dues** card. Admin member remove / group
-delete kar sakta hai. Excel (.xls) export aur JSON backup
-export/import Settings me hai. Deep QA: 23 unit tests (money fuzz
-500 random groups sahit) — `npm test`.
+The **Household** tab inside a group: rent ledger (member × month,
+partial payment, WhatsApp reminder), food contribution (fixed-daily or
+on-demand, expected vs paid), grocery list (tick an item to create an
+expense). Receipt photos attach to expenses (compressed to ~90KB).
+Pending Dues card on Home. The admin can remove members; only the
+creator can delete the group, after removing all members. Excel (.xls)
+export and JSON backup export/import are in Settings. Deep QA: unit
+tests including a money fuzz test — `npm test`.
 
 ## 🧾 Shared receipt photos (v1.3.0)
 
-Koi bhi member receipt photo lagaye to **group ke sab members ko dikhti
-hai**. Photo compress hokar (~90KB) Firestore ke
-`groups/{groupId}/receipts/{expenseId}` doc me jaati hai — paid Firebase
-Storage/Blaze ki zaroorat nahi, sab **₹0** hai. Free Spark Firestore me
-1 GiB storage milta hai; ~90KB/photo par lagbhag **10,000 receipts** aa
-jayengi. Bina sign-in ke photo phone me rehti hai aur sign-in hote hi
-apne aap upload ho jati hai. Kharcha delete karne par receipt bhi cloud
-se delete ho jati hai. Dhyan do: iske liye `firestore.rules` ka naya
-version Firebase Console me dobara **Publish** karna hoga.
+When any member attaches a receipt photo, **all group members can see
+it**. The photo is compressed (~90KB) into a Firestore
+`groups/{groupId}/receipts/{expenseId}` doc — no paid Firebase
+Storage/Blaze needed, everything is **₹0**. Free Spark Firestore
+includes 1 GiB of storage; at ~90KB/photo that is roughly **10,000
+receipts**. Without sign-in the photo stays on the phone and uploads
+automatically after sign-in. Deleting an expense also deletes its
+cloud receipt. Note: the updated `firestore.rules` must be **Published**
+again in the Firebase Console for this to work.

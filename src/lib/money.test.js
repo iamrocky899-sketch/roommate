@@ -135,7 +135,7 @@ test('splitItems aggregates per-member shares and total', () => {
 test('computeAwards finds top payer, generous and biggest bill', () => {
   const awards = computeAwards([
     { payerId: 'a', amountPaise: 90000, splitType: 'equal', desc: 'Dinner' },
-    { payerId: 'b', amountPaise: 30000, splitType: 'treat', desc: 'Chai treat' },
+    { payerId: 'b', amountPaise: 30000, splitType: 'treat', desc: 'Tea treat' },
     { payerId: 'a', amountPaise: 10000, splitType: 'equal', desc: 'Cab' },
   ]);
   assert.equal(awards.topPayer.memberId, 'a');
