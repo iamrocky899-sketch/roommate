@@ -8,7 +8,9 @@ import {
   emptyHousehold, normalizeGroup, isValidPeriod, rentPending, rentStatus,
   rentSummary, applyRentPayment, foodSummary, pendingDues,
   whatsappReminderUrl, groupToExcelHtml, makeBackup, parseBackup,
-  isGroupCreator, membersBlockingDelete, categoryLabel,
+  isGroupCreator, membersBlockingDelete, categoryLabel, memberName,
+  applyRecurringToGroup, archiveFoodPeriod, memberRemovalBlockers,
+  buildActivityEvents, groupToPdfHtml,
 } from './lib/household.js';
 import { makeT } from './lib/i18n.js';
 import { TERMS_META, TERMS_SUMMARY, TERMS_SECTIONS } from './lib/terms.js';
@@ -56,9 +58,6 @@ function emptyGroup({ name, type, members }) {
   };
 }
 
-const escHtml = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
-  .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-
 // Migrate v0.2 state { me, group, members, expenses, settlements } to
 // v1.0 { me, lang, groups: [...], activeGroupId } without losing data.
 // English only: any saved lang value migrates to 'english'.
@@ -90,32 +89,11 @@ function loadState() {
   return null;
 }
 
-// Add due recurring expenses (monthly) — runs on load.
+// Add due recurring expenses (monthly, with catch-up for missed
+// months) — runs on load. Logic lives in lib/household.js (tested).
 function applyRecurring(state) {
-  const now = new Date();
-  const mk = monthKey(now);
-  let changed = false;
-  const groups = state.groups.map((g) => {
-    let expenses = g.expenses;
-    const memberIds = new Set(g.members.map((m) => m.id));
-    const recurring = (g.recurring ?? []).map((r) => {
-      const participants = (r.participantIds ?? []).filter((id) => memberIds.has(id));
-      if (r.lastAdded !== mk && now.getDate() >= r.dayOfMonth &&
-          memberIds.has(r.payerId) && participants.length && r.amountPaise > 0) {
-        changed = true;
-        expenses = [...expenses, {
-          id: uid(), desc: r.desc, category: r.category, payerId: r.payerId,
-          amountPaise: r.amountPaise, splitType: 'equal',
-          shares: splitEqual(r.amountPaise, participants),
-          recurring: true, comments: [], createdAt: Date.now(),
-        }];
-        return { ...r, lastAdded: mk };
-      }
-      return r;
-    });
-    return { ...g, expenses, recurring };
-  });
-  return changed ? { ...state, groups } : state;
+  const groups = state.groups.map((g) => applyRecurringToGroup(g));
+  return groups.some((g, i) => g !== state.groups[i]) ? { ...state, groups } : state;
 }
 
 const DEFAULT_SETTINGS = {
@@ -284,7 +262,9 @@ export default function App() {
         if (syncedRef.current.get(g.id) === json) continue;
         (cloudRef.current?.uploadGroup(g, cloudUser.uid) ?? Promise.reject())
           .then(() => syncedRef.current.set(g.id, json))
-          .catch(() => setSyncMsg('⚠️ One change did not sync — it will retry automatically.'));
+          .catch((err) => setSyncMsg(err?.message?.includes('too large to sync')
+            ? `⚠️ ${err.message}`
+            : '⚠️ One change did not sync — it will retry automatically.'));
       }
     }, 800);
     return () => clearTimeout(timer);
@@ -320,23 +300,28 @@ export default function App() {
   }, [state.groups, cloudUser]);
 
   useEffect(() => {
+    // Signed in: receipt photos live in the cloud and are re-fetched
+    // when the group opens, so do not cache a year of photos in
+    // localStorage (that would blow the ~5MB phone quota). Logged
+    // out, photos must persist locally, with a slim fallback.
+    const slimState = () => ({ ...state, groups: state.groups.map((g) => ({
+      ...g, expenses: g.expenses.map(({ receipt, ...e }) =>
+        ({ ...e, hasReceipt: Boolean(receipt || e.hasReceipt) })),
+    })) });
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      localStorage.setItem(STORAGE_KEY,
+        JSON.stringify(cloudUser ? slimState() : state));
       if (storageError) setStorageError('');
     } catch {
       try {
-        const slim = { ...state, groups: state.groups.map((g) => ({
-          ...g, expenses: g.expenses.map(({ receipt, ...e }) =>
-            ({ ...e, hasReceipt: Boolean(receipt || e.hasReceipt) })),
-        })) };
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(slimState()));
         setStorageError('⚠️ Phone storage is full — receipt photos could not be saved, but the rest of your data is saved.');
       } catch {
         setStorageError('⚠️ Data could not be saved — phone storage is full. Take a JSON backup from Settings and delete some data.');
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state]);
+  }, [state, cloudUser]);
 
   useEffect(() => {
     const apply = () => {
@@ -407,7 +392,7 @@ export default function App() {
     );
   }
 
-  const nameOf = (id) => group.members.find((m) => m.id === id)?.name ?? '—';
+  const nameOf = (id) => memberName(group, id);
   const upiOf = (id) => group.members.find((m) => m.id === id)?.upiId ?? '';
   const myBalance = balances[state.me.id] ?? 0;
   const allSettled = payments.length === 0 && group.expenses.length > 0;
@@ -436,7 +421,7 @@ export default function App() {
     })
     .reduce((s2, e) => s2 + e.amountPaise, 0);
   const standings = state.groups.flatMap((g) => {
-    const nm = (id) => g.members.find((m) => m.id === id)?.name ?? '—';
+    const nm = (id) => memberName(g, id);
     return simplifyDebts(groupBalances(g)).map((p) => ({
       ...p, groupId: g.id, groupName: g.name, fromName: nm(p.fromId), toName: nm(p.toId),
     }));
@@ -494,7 +479,7 @@ export default function App() {
   };
 
   const exportCsv = (g = group) => {
-    const nm = (id) => g.members.find((m) => m.id === id)?.name ?? '—';
+    const nm = (id) => memberName(g, id);
     const blob = new Blob([expensesToCsv(g.expenses, nm)], { type: 'text/csv' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -504,24 +489,10 @@ export default function App() {
   };
 
   const exportPdf = () => {
-    const rows = group.expenses.map((e) =>
-      `<tr><td>${new Date(e.createdAt).toLocaleDateString('en-IN')}</td><td>${escHtml(e.desc)}</td>` +
-      `<td>${escHtml(categoryLabel(e.category))}</td><td>${escHtml(nameOf(e.payerId))}</td><td style="text-align:right">${formatINR(e.amountPaise)}</td></tr>`).join('');
-    const balRows = group.members.map((m) =>
-      `<tr><td>${escHtml(m.name)}</td><td style="text-align:right">${formatINR(balances[m.id] ?? 0)}</td></tr>`).join('');
-    const payRows = payments.map((p) =>
-      `<tr><td>${escHtml(nameOf(p.fromId))} → ${escHtml(nameOf(p.toId))}</td><td style="text-align:right">${formatINR(p.amountPaise)}</td></tr>`).join('');
     const w = window.open('', '_blank');
     if (!w) { window.alert('Please allow browser popups for the PDF, then try again.'); return; }
-    w.document.write(`<html><head><title>RoomMate — ${escHtml(group.name)}</title>
-      <style>body{font-family:system-ui;padding:24px}table{width:100%;border-collapse:collapse;margin:12px 0}
-      td,th{border-bottom:1px solid #ddd;padding:8px;text-align:left}</style></head><body>
-      <h1>🏠 RoomMate — ${escHtml(group.name)}</h1><p>${escHtml(group.type)} · ${new Date().toLocaleDateString('en-IN')}</p>
-      <h2>Expenses</h2><table><tr><th>Date</th><th>Expense</th><th>Category</th><th>Paid by</th><th>Amount</th></tr>${rows}</table>
-      <h2>Balance</h2><table>${balRows}</table>
-      <h2>Who pays whom</h2><table>${payRows || '<tr><td>All settled 🎉</td></tr>'}</table>
-      <p>Developer: Rakibul Islam (Rocky) · RoomMate — free &amp; open source</p>
-      </body></html>`);
+    w.document.write(groupToPdfHtml(group, balances, payments, nameOf, formatINR,
+      new Date().toLocaleDateString('en-IN')));
     w.document.close();
     w.focus();
     w.print();
@@ -595,7 +566,7 @@ export default function App() {
     URL.revokeObjectURL(a.href);
   };
   const exportExcel = (g = group) => {
-    const nm = (id) => g.members.find((m) => m.id === id)?.name ?? '—';
+    const nm = (id) => memberName(g, id);
     download(groupToExcelHtml(g, groupBalances(g), nm, formatINR),
       `roommate-${g.name.toLowerCase().replace(/\s+/g, '-')}.xls`, 'application/vnd.ms-excel');
   };
@@ -619,8 +590,9 @@ export default function App() {
       setDeleteModal({ type: 'creator-remove', member });
       return;
     }
-    if ((balances[member.id] ?? 0) !== 0) {
-      setDeleteModal({ type: 'balance', member });
+    const blockers = memberRemovalBlockers(group, member.id, balances);
+    if (blockers.length) {
+      setDeleteModal({ type: 'balance', member, blockers });
       return;
     }
     setDeleteModal({ type: 'remove-confirm', member });
@@ -628,6 +600,8 @@ export default function App() {
   const confirmRemoveMember = (member) => {
     updateGroup((g) => ({
       ...g,
+      // Keep the name for past history (expenses/activity/exports).
+      formerMembers: { ...(g.formerMembers ?? {}), [member.id]: member.name },
       members: g.members.filter((m) => m.id !== member.id),
       recurring: g.recurring.map((r) => ({
         ...r, participantIds: (r.participantIds ?? []).filter((id) => id !== member.id),
@@ -675,7 +649,7 @@ export default function App() {
   const searchResults = query.trim() ? {
     groups: state.groups.filter((g) => g.name.toLowerCase().includes(query.toLowerCase())),
     expenses: state.groups.flatMap((g) => g.expenses
-      .filter((e) => `${escHtml(e.desc)} ${escHtml(categoryLabel(e.category))}`.toLowerCase().includes(query.toLowerCase()))
+      .filter((e) => `${e.desc} ${categoryLabel(e.category)}`.toLowerCase().includes(query.toLowerCase()))
       .map((e) => ({ ...e, groupId: g.id, groupName: g.name }))),
   } : { groups: [], expenses: [] };
 
@@ -1002,7 +976,17 @@ export default function App() {
               <Members
                 group={group} meId={state.me.id} balances={balances} t={t}
                 isAdmin={isAdmin || isCreator} onRemove={removeMember}
-                onAdd={(name) => updateGroup((g) => ({ ...g, members: [...g.members, { id: uid(), name, upiId: '' }] }))}
+                onAdd={(name) => {
+                    const id = uid();
+                    updateGroup((g) => ({
+                      ...g,
+                      members: [...g.members, { id, name, upiId: '' }],
+                      // New member shares future recurring expenses too.
+                      recurring: (g.recurring ?? []).map((r) => ({
+                        ...r, participantIds: [...new Set([...(r.participantIds ?? []), id])],
+                      })),
+                    }));
+                  }}
                 onUpi={(id, upiId) => updateGroup((g) => ({
                   ...g, members: g.members.map((m) => (m.id === id ? { ...m, upiId } : m)),
                 }))}
@@ -1284,7 +1268,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.4.1</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.4.2</span></span><span>›</span>
             </button>
           </section>
 
@@ -1292,7 +1276,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.4.1</p>
+            <p className="muted">Split Expenses · Version 1.4.2</p>
             <p>A simple app for splitting expenses between roommates,
               friends and family — create a group, add expenses, see who
               pays whom and how much, and settle up with UPI.</p>
@@ -1320,7 +1304,7 @@ export default function App() {
               }
             }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="developer-credit">RoomMate 1.4.1 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
+          <p className="developer-credit">RoomMate 1.4.2 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 
@@ -1360,10 +1344,13 @@ export default function App() {
             {deleteModal.type === 'balance' && deleteModal.member && (
               <>
                 <h3>⚖️ Settle up first</h3>
-                <p><strong>{deleteModal.member.name}</strong> still has a balance of{' '}
-                  <strong>{formatINR(balances[deleteModal.member.id] ?? 0)}</strong> pending —
-                  please settle up first, then they can be removed. A member cannot
-                  be removed with unfinished accounts.</p>
+                <p><strong>{deleteModal.member.name}</strong> still has unfinished accounts:
+                  {(deleteModal.blockers ?? []).map((b, i) => (
+                    <span key={i}><br />• {b.kind === 'balance'
+                      ? `expense balance ${formatINR(b.amountPaise)}`
+                      : `${b.kind} (${b.period}) ${formatINR(b.amountPaise)} pending`}</span>
+                  ))}
+                  <br />Please clear these first, then they can be removed.</p>
                 <button className="primary wide" onClick={() => {
                   setDeleteModal(null); setTab('groups'); setView('settle');
                 }}>Go to settle up</button>
@@ -1727,11 +1714,6 @@ function Recurring({ group, nameOf, meId, t, updateGroup }) {
       </button>
     </section>
   );
-}
-
-function applyRecurringToGroup(g) {
-  const wrapped = applyRecurring({ groups: [g] });
-  return wrapped.groups[0];
 }
 
 // Downscale receipt photo to a small JPEG dataURL (target <= ~90KB) so it
@@ -2121,7 +2103,15 @@ function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery
               </label>
               <label>Month
                 <input type="month" value={food.period || monthKey()}
-                  onChange={(e) => setFood({ period: e.target.value })} />
+                  onChange={(e) => updateGroup((g) => ({
+                    ...g,
+                    household: {
+                      ...g.household,
+                      // Archive the old month first so its unpaid food
+                      // deficit stays visible in pending dues.
+                      food: { ...archiveFoodPeriod(g.household.food), period: e.target.value },
+                    },
+                  }))} />
               </label>
             </div>
             {group.members.map((m) => {
@@ -2325,40 +2315,7 @@ function Trip({ group, meId, nameOf, t, allSettled, onChat }) {
 }
 
 function Activity({ groups, meId, t }) {
-  const events = [];
-  for (const group of groups) {
-    const nameOf = (id) => group.members.find((m) => m.id === id)?.name ?? '—';
-    for (const e of group.expenses) {
-      events.push({ id: `e-${group.id}-${e.id}`, at: e.createdAt, icon: e.recurring ? '🔁' : '🧾',
-        text: `${escHtml(nameOf(e.payerId))} paid ${formatINR(e.amountPaise)} for "${escHtml(e.desc)}"`, groupName: group.name });
-      for (const c of e.comments ?? []) {
-        events.push({ id: `c-${group.id}-${c.id}`, at: c.createdAt, icon: '💬',
-          text: `${nameOf(c.authorId)} commented on "${escHtml(e.desc)}": ${c.text}`, groupName: group.name });
-      }
-    }
-    for (const st of group.settlements) {
-      events.push({ id: `s-${group.id}-${st.id}`, at: st.createdAt, icon: '✅',
-        text: `${nameOf(st.fromId)} settled ${formatINR(st.amountPaise)} with ${nameOf(st.toId)}`, groupName: group.name });
-    }
-    const hh = group.household ?? {};
-    for (const r of hh.rent ?? []) {
-      events.push({ id: `r-${group.id}-${r.id}`, at: r.createdAt ?? 0, icon: '🏠',
-        text: `${nameOf(r.memberId)}'s rent for ${r.period} was added: ${formatINR(r.amountPaise)}`, groupName: group.name });
-    }
-    for (const c of hh.food?.contributions ?? []) {
-      events.push({ id: `f-${group.id}-${c.id}`, at: c.createdAt, icon: '🍲',
-        text: `${nameOf(c.memberId)} contributed ${formatINR(c.amountPaise)} for food`, groupName: group.name });
-    }
-    for (const item of hh.grocery ?? []) {
-      events.push({ id: `g-${group.id}-${item.id}`, at: item.createdAt ?? 0, icon: '🛒',
-        text: `${nameOf(item.addedBy)} added "${item.name}" to the grocery list`, groupName: group.name });
-    }
-    for (const msg of group.chat ?? []) {
-      events.push({ id: `m-${group.id}-${msg.id}`, at: msg.createdAt, icon: '💬',
-        text: `${nameOf(msg.authorId)}: ${msg.text}`, groupName: group.name });
-    }
-  }
-  events.sort((a, b) => b.at - a.at);
+  const events = buildActivityEvents(groups);
   return (
     <main>
       <h1 className="page-title big">{t('activity')}</h1>

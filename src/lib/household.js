@@ -1,10 +1,11 @@
 // RoomMate household logic — rent ledger, food contributions,
 // grocery list. Pure functions, integer paise, unit-tested.
+import { splitEqual, formatINR } from './money.js';
 
 export function emptyHousehold() {
   return {
     rent: [],
-    food: { mode: 'fixed', dailyPaise: 0, period: '', days: {}, contributions: [] },
+    food: { mode: 'fixed', dailyPaise: 0, period: '', days: {}, contributions: [], archive: [] },
     grocery: [],
   };
 }
@@ -49,6 +50,8 @@ export function normalizeGroup(g, fallbackAdminId) {
     chat: (Array.isArray(g.chat) ? g.chat : []).filter((x) => x && x.id && typeof x.text === 'string'),
     recurring: Array.isArray(g.recurring) ? g.recurring : [],
     adminId,
+    formerMembers: g.formerMembers && typeof g.formerMembers === 'object' && !Array.isArray(g.formerMembers)
+      ? g.formerMembers : {},
     household: {
       rent: Array.isArray(h.rent) ? h.rent : [],
       grocery: Array.isArray(h.grocery) ? h.grocery : [],
@@ -58,6 +61,8 @@ export function normalizeGroup(g, fallbackAdminId) {
         period: typeof food.period === 'string' ? food.period : '',
         days: food.days && typeof food.days === 'object' && !Array.isArray(food.days) ? food.days : {},
         contributions: Array.isArray(food.contributions) ? food.contributions : [],
+        archive: (Array.isArray(food.archive) ? food.archive : [])
+          .filter((a) => a && isValidPeriod(a.period)),
       },
     },
   };
@@ -79,6 +84,14 @@ export function isGroupCreator(group, meId, uid) {
 export function membersBlockingDelete(group) {
   const g = normalizeGroup(group);
   return g.members.filter((m) => m.id !== g.creatorId);
+}
+
+// Display name for a member id, including members removed earlier
+// (their past expenses stay in history with their name, not a dash).
+export function memberName(group, id) {
+  const g = group ?? {};
+  return (g.members ?? []).find((m) => m.id === id)?.name
+    ?? g.formerMembers?.[id] ?? '—';
 }
 
 export const isValidPeriod = (p) => /^\d{4}-(0[1-9]|1[0-2])$/.test(p ?? '');
@@ -114,24 +127,43 @@ export function applyRentPayment(entry, payPaise) {
 // Food: fixed-daily expected = dailyPaise * days[memberId] for food.period.
 // Contributions [{id, memberId, amountPaise, period, note, createdAt}] count
 // toward the period they were made for (missing period = current period).
-export function foodSummary(food, memberIds) {
-  const period = food?.period ?? '';
+export function foodSummary(food, memberIds, periodOverride) {
+  const period = periodOverride?.period ?? food?.period ?? '';
+  const dailyPaise = periodOverride?.dailyPaise ?? food?.dailyPaise ?? 0;
+  const daysMap = periodOverride?.days ?? food?.days ?? {};
   const paid = {};
   for (const c of food?.contributions ?? []) {
-    if ((c.period ?? period) !== period) continue;
+    if ((c.period ?? food?.period ?? '') !== period) continue;
     paid[c.memberId] = (paid[c.memberId] ?? 0) + (c.amountPaise ?? 0);
   }
   const out = {};
   for (const id of memberIds) {
-    const days = Math.max(0, Math.floor(Number(food?.days?.[id]) || 0));
-    const expected = food?.mode === 'fixed' ? (food.dailyPaise ?? 0) * days : 0;
+    const days = Math.max(0, Math.floor(Number(daysMap?.[id]) || 0));
+    const expected = food?.mode === 'fixed' ? dailyPaise * days : 0;
     const paidPaise = paid[id] ?? 0;
     out[id] = { days, expected, paid: paidPaise, balance: paidPaise - expected };
   }
   return out;
 }
 
-// All pending dues for the Home card: rent pending + food deficit (fixed mode).
+// Snapshot the current fixed-daily food period into food.archive before
+// moving to a new month, so last month's unpaid food deficit does not
+// silently vanish when the period changes. Contributions keep counting
+// toward their own period, so paying an old deficit later still clears it.
+export function archiveFoodPeriod(food) {
+  if (!food || food.mode !== 'fixed' || !isValidPeriod(food.period)) return food;
+  const archive = Array.isArray(food.archive) ? food.archive : [];
+  if (archive.some((a) => a.period === food.period)) return food;
+  return {
+    ...food,
+    archive: [...archive, {
+      period: food.period, dailyPaise: food.dailyPaise ?? 0, days: { ...(food.days ?? {}) },
+    }],
+  };
+}
+
+// All pending dues for the Home card: rent pending + food deficits
+// (current period and every archived period).
 export function pendingDues(group) {
   const g = normalizeGroup(group);
   const dues = [];
@@ -142,17 +174,38 @@ export function pendingDues(group) {
     }
   }
   if (g.household.food.mode === 'fixed') {
-    const summary = foodSummary(g.household.food, g.members.map((m) => m.id));
-    for (const [memberId, row] of Object.entries(summary)) {
-      if (row.balance < 0) {
-        dues.push({
-          kind: 'food', id: `food-${memberId}`, memberId,
-          period: g.household.food.period, amountPaise: -row.balance,
-        });
+    const memberIds = g.members.map((m) => m.id);
+    const periods = [
+      ...(g.household.food.archive ?? []),
+      { period: g.household.food.period, dailyPaise: g.household.food.dailyPaise, days: g.household.food.days },
+    ].filter((p, i, all) => p.period
+      && all.findIndex((x) => x.period === p.period) === i);
+    for (const p of periods) {
+      const summary = foodSummary(g.household.food, memberIds, p);
+      for (const [memberId, row] of Object.entries(summary)) {
+        if (row.balance < 0) {
+          dues.push({
+            kind: 'food', id: `food-${p.period}-${memberId}`, memberId,
+            period: p.period, amountPaise: -row.balance,
+          });
+        }
       }
     }
   }
   return dues.sort((a, b) => b.amountPaise - a.amountPaise);
+}
+
+// Why a member cannot be removed yet: unsettled expense balance, or
+// pending rent / food dues (removing them would orphan those dues).
+export function memberRemovalBlockers(group, memberId, balances) {
+  const g = normalizeGroup(group);
+  const blockers = [];
+  const balance = balances?.[memberId] ?? 0;
+  if (balance !== 0) blockers.push({ kind: 'balance', amountPaise: balance });
+  for (const d of pendingDues(g)) {
+    if (d.memberId === memberId) blockers.push(d);
+  }
+  return blockers;
 }
 
 export function whatsappReminderUrl({ name, amountText, what, groupName }) {
@@ -219,4 +272,123 @@ export function parseBackup(text) {
     activeGroupId: state.groups.some((g) => g.id === state.activeGroupId)
       ? state.activeGroupId : state.groups[0].id,
   };
+}
+
+// --- Recurring monthly expenses -------------------------------------------
+// Fires every month that is due, catching up months the app was not
+// opened (lastAdded -> current month). Expense date = the due day of
+// that month, id is deterministic per recurring+month so the same
+// month can never be added twice. Pure: pass `now` in tests.
+const periodOf = (y, m) => `${y}-${String(m + 1).padStart(2, '0')}`;
+function nextPeriod(period) {
+  const [y, m] = period.split('-').map(Number);
+  return m === 12 ? `${y + 1}-01` : periodOf(y, m); // m is 1-based: next month index = m
+}
+
+export function applyRecurringToGroup(group, now = new Date()) {
+  const g = normalizeGroup(group);
+  const memberIds = new Set(g.members.map((m) => m.id));
+  const currentPeriod = periodOf(now.getFullYear(), now.getMonth());
+  let expenses = g.expenses;
+  const existingIds = new Set(expenses.map((e) => e.id));
+  const recurring = (g.recurring ?? []).map((r) => {
+    const participants = [...new Set(r.participantIds ?? [])].filter((id) => memberIds.has(id));
+    if (!memberIds.has(r.payerId) || !participants.length
+      || !Number.isSafeInteger(r.amountPaise) || r.amountPaise <= 0) return r;
+    const dayOfMonth = Math.min(28, Math.max(1, Math.floor(r.dayOfMonth) || 1));
+    // Months to fire: after lastAdded up to current month. A brand-new
+    // recurring (no lastAdded) only fires for the current month.
+    const months = [];
+    if (isValidPeriod(r.lastAdded)) {
+      let p = nextPeriod(r.lastAdded);
+      while (p <= currentPeriod && months.length < 120) { months.push(p); p = nextPeriod(p); }
+    } else if (currentPeriod >= (r.startPeriod ?? currentPeriod)) {
+      months.push(currentPeriod);
+    }
+    let lastAdded = r.lastAdded ?? '';
+    for (const period of months) {
+      if (period === currentPeriod && now.getDate() < dayOfMonth) break;
+      const id = `rec-${r.id}-${period}`;
+      if (!existingIds.has(id)) {
+        const [y, m] = period.split('-').map(Number);
+        expenses = [...expenses, {
+          id, desc: r.desc, category: r.category, payerId: r.payerId,
+          amountPaise: r.amountPaise, splitType: 'equal',
+          shares: splitEqual(r.amountPaise, participants),
+          recurring: true, comments: [],
+          createdAt: new Date(y, m - 1, dayOfMonth).getTime(),
+        }];
+        existingIds.add(id);
+      }
+      lastAdded = period;
+    }
+    return lastAdded !== (r.lastAdded ?? '') ? { ...r, lastAdded } : r;
+  });
+  return expenses === g.expenses && recurring.every((r, i) => r === g.recurring[i])
+    ? g : { ...g, expenses, recurring };
+}
+
+// --- Activity timeline -----------------------------------------------------
+// Plain-text events (React escapes on render — never pre-escape here,
+// that would show "&amp;" to the user). Sorted newest first.
+export function buildActivityEvents(groups) {
+  const events = [];
+  for (const group of groups ?? []) {
+    const g = normalizeGroup(group);
+    const nameOf = (id) => memberName(g, id);
+    const fmt = formatINR;
+    for (const e of g.expenses) {
+      events.push({ id: `e-${g.id}-${e.id}`, at: e.createdAt, icon: e.recurring ? '🔁' : '🧾',
+        text: `${nameOf(e.payerId)} paid ${fmt(e.amountPaise)} for "${e.desc}"`, groupName: g.name });
+      for (const c of e.comments ?? []) {
+        events.push({ id: `c-${g.id}-${c.id}`, at: c.createdAt, icon: '💬',
+          text: `${nameOf(c.authorId)} commented on "${e.desc}": ${c.text}`, groupName: g.name });
+      }
+    }
+    for (const st of g.settlements) {
+      events.push({ id: `s-${g.id}-${st.id}`, at: st.createdAt, icon: '✅',
+        text: `${nameOf(st.fromId)} settled ${fmt(st.amountPaise)} with ${nameOf(st.toId)}`, groupName: g.name });
+    }
+    const hh = g.household;
+    for (const r of hh.rent) {
+      events.push({ id: `r-${g.id}-${r.id}`, at: r.createdAt ?? 0, icon: '🏠',
+        text: `${nameOf(r.memberId)}'s rent for ${r.period} was added: ${fmt(r.amountPaise)}`, groupName: g.name });
+    }
+    for (const c of hh.food.contributions) {
+      events.push({ id: `f-${g.id}-${c.id}`, at: c.createdAt, icon: '🍲',
+        text: `${nameOf(c.memberId)} contributed ${fmt(c.amountPaise)} for food`, groupName: g.name });
+    }
+    for (const item of hh.grocery) {
+      events.push({ id: `g-${g.id}-${item.id}`, at: item.createdAt ?? 0, icon: '🛒',
+        text: `${nameOf(item.addedBy)} added "${item.name}" to the grocery list`, groupName: g.name });
+    }
+    for (const msg of g.chat) {
+      events.push({ id: `m-${g.id}-${msg.id}`, at: msg.createdAt, icon: '💬',
+        text: `${nameOf(msg.authorId)}: ${msg.text}`, groupName: g.name });
+    }
+  }
+  return events.sort((a, b) => b.at - a.at);
+}
+
+// --- PDF (print) HTML -------------------------------------------------------
+export function groupToPdfHtml(group, balances, payments, nameOf, formatINR, dateText) {
+  const g = normalizeGroup(group);
+  const rows = g.expenses.map((e) =>
+    `<tr><td>${new Date(e.createdAt).toLocaleDateString('en-IN')}</td><td>${esc(e.desc)}</td>` +
+    `<td>${esc(categoryLabel(e.category))}</td><td>${esc(nameOf(e.payerId))}</td>` +
+    `<td style="text-align:right">${esc(formatINR(e.amountPaise))}</td></tr>`).join('');
+  const balRows = g.members.map((m) =>
+    `<tr><td>${esc(m.name)}</td><td style="text-align:right">${esc(formatINR(balances[m.id] ?? 0))}</td></tr>`).join('');
+  const payRows = (payments ?? []).map((p) =>
+    `<tr><td>${esc(nameOf(p.fromId))} → ${esc(nameOf(p.toId))}</td>` +
+    `<td style="text-align:right">${esc(formatINR(p.amountPaise))}</td></tr>`).join('');
+  return `<html><head><title>RoomMate — ${esc(g.name)}</title>` +
+    '<style>body{font-family:system-ui;padding:24px}table{width:100%;border-collapse:collapse;margin:12px 0}' +
+    'td,th{border-bottom:1px solid #ddd;padding:8px;text-align:left}</style></head><body>' +
+    `<h1>🏠 RoomMate — ${esc(g.name)}</h1><p>${esc(g.type)} · ${esc(dateText ?? '')}</p>` +
+    `<h2>Expenses</h2><table><tr><th>Date</th><th>Expense</th><th>Category</th><th>Paid by</th><th>Amount</th></tr>${rows}</table>` +
+    `<h2>Balance</h2><table>${balRows}</table>` +
+    `<h2>Who pays whom</h2><table>${payRows || '<tr><td>All settled 🎉</td></tr>'}</table>` +
+    '<p>Developer: Rakibul Islam (Rocky) · RoomMate — free &amp; open source</p>' +
+    '</body></html>';
 }

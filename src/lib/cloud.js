@@ -71,8 +71,16 @@ export async function signOutCloud() {
   await signOut(auth);
 }
 
+// Firestore hard limit is 1 MiB per document. A year of group data is
+// far below this; the guard turns a silent sync failure into a clear
+// message long before the limit if chat/comments grow for years.
+export const GROUP_DOC_LIMIT_BYTES = 950 * 1024;
+export function estimateDocBytes(docData) {
+  return new TextEncoder().encode(JSON.stringify(docData)).length;
+}
+
 // Strip local-only fields before writing; keep the group shape intact.
-function groupDoc(group, uid) {
+export function groupDocForCloud(group, uid) {
   const { memberUids, ...rest } = group;
   // Access follows current members: a removed member's uid drops out.
   // Receipt photos live in the receipts subcollection; the group doc only
@@ -109,7 +117,11 @@ export async function deleteCloudGroup(group) {
 
 export async function uploadGroup(group, uid) {
   ensure();
-  const data = groupDoc(group, uid);
+  const data = groupDocForCloud(group, uid);
+  if (estimateDocBytes(data) > GROUP_DOC_LIMIT_BYTES) {
+    throw new Error('This group has grown too large to sync (over ~950 KB). '
+      + 'Please take a JSON backup from Settings, then start a fresh group for the new period.');
+  }
   await setDoc(doc(db, 'groups', group.id), data);
   if (group.code) {
     await setDoc(doc(db, 'inviteCodes', group.code), { groupId: group.id });
@@ -216,6 +228,10 @@ export async function joinByCode(code, user, me) {
     const myId = me?.id && !takenIds.has(me.id) ? me.id : user.uid;
     group.members = [...(group.members ?? []),
       { id: myId, name: user.name || me?.name || 'Friend', upiId: me?.upiId ?? '', uid: user.uid }];
+    // A new member shares future recurring expenses too.
+    group.recurring = (group.recurring ?? []).map((r) => ({
+      ...r, participantIds: [...new Set([...(r.participantIds ?? []), myId])],
+    }));
     group.updatedAt = Date.now();
     group.updatedBy = user.uid;
     await setDoc(ref, group);

@@ -15,8 +15,8 @@
     "build": "vite build",
     "dev": "vite",
     "preview": "vite preview",
-    "test": "node --test src/lib/money.test.js src/lib/household.test.js src/lib/receipts.test.js"
+    "test": "node --test src/lib/money.test.js src/lib/household.test.js src/lib/receipts.test.js src/lib/year-simulation.test.js"
   },
   "type": "module",
-  "version": "1.4.1"
+  "version": "1.4.2"
 }

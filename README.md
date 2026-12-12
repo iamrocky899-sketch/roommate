@@ -50,7 +50,7 @@ MIT — free to use, modify and share. Just keep the license notice.
 
 ---
 
-## What is built so far (v1.4.1)
+## What is built so far (v1.4.2)
 
 - Onboarding: name + UPI ID, group creation, add friends by name
 - Invite code + WhatsApp invite share + invite QR
@@ -68,14 +68,23 @@ MIT — free to use, modify and share. Just keep the license notice.
 - English-only interface; highlighted developer credit
 - Data is saved in the browser/phone localStorage, and syncs to
   Firestore when signed in
-- Money is handled in integer paise, with unit tests (`npm test`)
+- Money is handled in integer paise, with unit tests (`npm test`),
+  including a repeatable 1-year simulation (6 members, ~660 expenses,
+  rent/food/grocery/recurring/settlements, join + member removal)
+- Recurring expenses catch up missed months; unpaid food deficits stay
+  visible after the month changes; a member with pending rent/food
+  dues cannot be removed until they clear them
+- Long-term note: one heavy year of group data is ~330 KB in Firestore
+  (limit ~950 KB per group document). After roughly 2-3 heavy years,
+  take a JSON backup and start a fresh group for the new period — the
+  app warns clearly instead of failing silently
 
 ## How to run
 
 ```bash
 npm install
 npm run dev     # opens in the browser
-npm test        # money/household/receipts tests
+npm test        # money/household/receipts + 1-year simulation tests
 npm run build   # production build (dist/)
 ```
 
