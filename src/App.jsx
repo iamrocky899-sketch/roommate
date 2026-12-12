@@ -159,7 +159,8 @@ export default function App() {
               const text = `RoomMate group "${group.name}" join karo, code: ${group.code}`;
               window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
             }}
-          >{t('invite')}</button>
+>{t('invite')}</button>
+          <button className="ghost" onClick={() => setTab('about')} aria-label={t('about')}>ℹ️</button>
         </div>
       </header>
 
@@ -309,6 +310,32 @@ export default function App() {
               ))}
             </section>
           )}
+        </main>
+      )}
+
+      {tab === 'about' && (
+        <main>
+          <section className="card about-card">
+            <div className="about-logo" aria-hidden="true">🏠</div>
+            <h2>RoomMate</h2>
+            <p className="muted">Split Expenses · Version 1.0.0</p>
+            <p>Roommates, doston aur family ke beech kharcha baantne ka
+              simple app — group banao, kharcha add karo, dekho kaun
+              kisko kitna dega, aur UPI se settle karo.</p>
+            <p><strong>No ads · No limits · Bilkul free</strong></p>
+          </section>
+          <section className="card">
+            <h3>{t('developedBy')}</h3>
+            <div className="row"><span>👨‍💻 Developer</span><strong>Rakibul Islam (Rocky)</strong></div>
+            <div className="row"><span>🐙 GitHub</span>
+              <a href="https://github.com/iamrocky899-sketch/roommate" target="_blank" rel="noreferrer">
+                iamrocky899-sketch/roommate
+              </a>
+            </div>
+            <div className="row"><span>📜 License</span><strong>MIT — free &amp; open source</strong></div>
+            <p className="muted">Ye app har koi free me use, badal aur baant sakta hai.
+              Made with ❤️ in Assam, India.</p>
+          </section>
         </main>
       )}
 

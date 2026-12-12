@@ -207,3 +207,5 @@ button { font-family: inherit; cursor: pointer; }
 .confetti { font-size: 30px; display: flex; justify-content: center; gap: 10px; }
 .confetti span { display: inline-block; animation: confetti-bounce 0.9s ease-in-out infinite alternate; }
 @keyframes confetti-bounce { from { transform: translateY(0) rotate(-8deg); } to { transform: translateY(-14px) rotate(8deg); } }
+.about-card { text-align: center; }
+.about-logo { font-size: 3rem; }

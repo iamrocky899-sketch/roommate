@@ -53,6 +53,8 @@ const STRINGS = {
   wheel: { hinglish: 'Agla kaun dega?', hindi: 'अगला कौन देगा?', bangla: 'পরের বার কে দেবে?' },
   spin: { hinglish: 'Wheel Ghumao 🎡', hindi: 'पहिया घुमाओ 🎡', bangla: 'চাকা ঘোরাও 🎡' },
   awards: { hinglish: 'Awards 🏆', hindi: 'पुरस्कार 🏆', bangla: 'পুরস্কার 🏆' },
+  about: { hinglish: 'About App', hindi: 'ऐप के बारे में', bangla: 'অ্যাপ সম্পর্কে' },
+  developedBy: { hinglish: 'Developer', hindi: 'डेवलपर', bangla: 'ডেভেলপার' },
   comment: { hinglish: 'Comment likho…', hindi: 'टिप्पणी लिखो…', bangla: 'মন্তব্য লেখো…' },
 };
 
