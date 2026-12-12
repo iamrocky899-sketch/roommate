@@ -209,3 +209,4 @@ button { font-family: inherit; cursor: pointer; }
 @keyframes confetti-bounce { from { transform: translateY(0) rotate(-8deg); } to { transform: translateY(-14px) rotate(8deg); } }
 .about-card { text-align: center; }
 .about-logo { font-size: 3rem; }
+.about-icon { border-radius: 24px; }

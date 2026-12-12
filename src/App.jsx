@@ -5,6 +5,7 @@ import {
   computeAwards, upiLink, inviteCode,
 } from './lib/money.js';
 import { LANGS, makeT } from './lib/i18n.js';
+import { APP_ICON } from './lib/icon.js';
 
 const STORAGE_KEY = 'roommate-v1';
 const CATEGORIES = ['Khana', 'Grocery', 'Rent', 'Bijli', 'Travel', 'Other'];
@@ -316,7 +317,7 @@ export default function App() {
       {tab === 'about' && (
         <main>
           <section className="card about-card">
-            <div className="about-logo" aria-hidden="true">🏠</div>
+            <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="112" height="112" />
             <h2>RoomMate</h2>
             <p className="muted">Split Expenses · Version 1.0.0</p>
             <p>Roommates, doston aur family ke beech kharcha baantne ka
