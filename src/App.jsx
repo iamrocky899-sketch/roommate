@@ -7,6 +7,9 @@ import {
 import { LANGS, makeT } from './lib/i18n.js';
 import { APP_ICON } from './lib/icon.js';
 import QRCode from 'qrcode';
+// Firebase loads lazily (only after sign-in) so the local app stays light.
+let cloudPromise = null;
+const loadCloud = () => (cloudPromise ??= import('./lib/cloud.js'));
 
 const STORAGE_KEY = 'roommate-v1';
 const CATEGORIES = ['Khana', 'Grocery', 'Rent', 'Bijli', 'Travel', 'Other'];
@@ -125,6 +128,94 @@ export default function App() {
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
   const t = makeT(state.lang);
   const settings = state.settings;
+  const [cloudUser, setCloudUser] = useState(null);
+  const [syncMsg, setSyncMsg] = useState('');
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const syncedRef = useRef(new Map()); // groupId -> JSON last synced
+
+  const cloudRef = useRef(null);
+  // Firebase Auth state — only load Firebase if user signed in before.
+  useEffect(() => {
+    if (!localStorage.getItem('roommate-cloud')) return undefined;
+    let unsub = null; let dead = false;
+    loadCloud().then((cloud) => {
+      cloudRef.current = cloud;
+      if (!dead) unsub = cloud.onAuth(setCloudUser);
+    }).catch(() => {});
+    return () => { dead = true; unsub?.(); };
+  }, []);
+
+  const handleSignIn = async () => {
+    try {
+      const cloud = await loadCloud();
+      cloudRef.current = cloud;
+      localStorage.setItem('roommate-cloud', '1');
+      cloud.onAuth(setCloudUser);
+      await cloud.signInGoogle();
+    } catch { setSyncMsg('⚠️ Sign in nahi ho paya — dobara try karo.'); }
+  };
+  const handleSignOut = async () => {
+    try { await cloudRef.current?.signOutCloud(); } catch { /* ignore */ }
+    localStorage.removeItem('roommate-cloud');
+    setCloudUser(null); setSyncMsg('');
+  };
+
+  // On sign-in: tag self with uid, upload local groups, then live-watch.
+  useEffect(() => {
+    if (!cloudUser) return undefined;
+    let unwatch = null;
+    let cancelled = false;
+    (async () => {
+      try {
+        setSyncMsg('☁️ Sync ho raha hai…');
+        const cur = stateRef.current;
+        if (cur.me && cur.me.uid !== cloudUser.uid) {
+          setState((st) => ({
+            ...st,
+            me: { ...st.me, uid: cloudUser.uid },
+            groups: st.groups.map((g) => ({
+              ...g,
+              members: g.members.map((m) => (m.id === st.me.id ? { ...m, uid: cloudUser.uid } : m)),
+            })),
+          }));
+        }
+        const cloud = cloudRef.current ?? await loadCloud();
+        cloudRef.current = cloud;
+        const uploaded = await cloud.uploadAll(stateRef.current.groups, cloudUser.uid);
+        uploaded.forEach((g) => syncedRef.current.set(g.id, JSON.stringify(g)));
+        if (cancelled) return;
+        unwatch = cloud.watchGroups(cloudUser.uid, (remote) => {
+          remote.forEach((g) => syncedRef.current.set(g.id, JSON.stringify(g)));
+          setState((st) => {
+            const groups = cloud.mergeGroups(st.groups, remote);
+            const activeGroupId = groups.some((g) => g.id === st.activeGroupId)
+              ? st.activeGroupId : groups[0]?.id ?? st.activeGroupId;
+            return { ...st, groups, activeGroupId };
+          });
+          setSyncMsg('☁️ Live sync on hai — sabke phone par ek hi hisaab dikhega.');
+        }, () => setSyncMsg('⚠️ Sync ruk gaya — Firestore rules publish hue hain ya nahi, check karo.'));
+      } catch {
+        if (!cancelled) setSyncMsg('⚠️ Sync nahi ho paya — internet ya Firestore rules check karo.');
+      }
+    })();
+    return () => { cancelled = true; unwatch?.(); };
+  }, [cloudUser]);
+
+  // Debounced write-through: local group changes go to Firestore.
+  useEffect(() => {
+    if (!cloudUser) return undefined;
+    const timer = setTimeout(() => {
+      for (const g of state.groups) {
+        const json = JSON.stringify(g);
+        if (syncedRef.current.get(g.id) === json) continue;
+        (cloudRef.current?.uploadGroup(g, cloudUser.uid) ?? Promise.reject())
+          .then(() => syncedRef.current.set(g.id, json))
+          .catch(() => setSyncMsg('⚠️ Ek change sync nahi hua — dobara try hoga.'));
+      }
+    }, 800);
+    return () => clearTimeout(timer);
+  }, [state.groups, cloudUser]);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -215,14 +306,32 @@ export default function App() {
     } catch { /* unsupported */ }
   };
 
-  const joinGroup = () => {
+  const joinGroup = async () => {
     const code = joinCode.trim().toUpperCase();
     const found = state.groups.find((g) => g.code === code);
     if (found) {
       setJoinMsg(''); setShowJoin(false); setJoinCode('');
       openGroup(found.id);
-    } else {
-      setJoinMsg('Ye code is phone ke kisi group se match nahi hua. Dost ke group me live join Firebase sync ke saath aayega — tab tak code sambhal kar rakho, ya apna group banao aur doston ko naam se add karo.');
+      return;
+    }
+    if (!cloudUser) {
+      setJoinMsg('Dost ke group me join karne ke liye pehle Settings me Google se sign in karo, phir ye code dalo — group live sync ke saath aa jayega.');
+      return;
+    }
+    setJoinMsg('☁️ Group dhoondh raha hai…');
+    try {
+      const cloud = cloudRef.current ?? await loadCloud();
+      const joined = await cloud.joinByCode(code, cloudUser, state.me);
+      if (!joined) {
+        setJoinMsg('Ye invite code nahi mila. Code dobara check karo — dost ko apne app me Google sign in karke group sync karna hoga.');
+        return;
+      }
+      syncedRef.current.set(joined.id, JSON.stringify(joined));
+      setState((st) => ({ ...st, groups: cloud.mergeGroups(st.groups, [joined]) }));
+      setJoinMsg(''); setShowJoin(false); setJoinCode('');
+      openGroup(joined.id);
+    } catch {
+      setJoinMsg('Join nahi ho paya — internet ya Firestore rules check karo, phir dobara try karo.');
     }
   };
 
@@ -731,6 +840,35 @@ export default function App() {
               <input aria-label="Email" placeholder="tumhara@email.com" defaultValue={settings.email}
                 onBlur={(e) => setSettings({ email: e.target.value.trim() })} />
             </span>
+          </section>
+
+          <p className="eyebrow">CLOUD SYNC</p>
+          <section className="card">
+            {cloudUser ? (
+              <>
+                <div className="row">
+                  <span>
+                    {cloudUser.photo
+                      ? <img src={cloudUser.photo} alt="" width="36" height="36" style={{ borderRadius: '50%', verticalAlign: 'middle', marginRight: 8 }} />
+                      : null}
+                    <strong>{cloudUser.name || 'Google user'}</strong>
+                    <br /><span className="muted">{cloudUser.email}</span>
+                  </span>
+                  <button className="ghost" onClick={handleSignOut}>Sign out</button>
+                </div>
+                <p className="muted">{syncMsg || '☁️ Live sync on hai.'}</p>
+              </>
+            ) : (
+              <>
+                <strong>☁️ Sabke phone par live hisaab</strong>
+                <p className="muted">Google se sign in karo — tumhare groups cloud me sync ho jayenge,
+                  dost invite code se join karke wahi hisaab live dekhenge. Bina sign in ke bhi app pura chalta hai.</p>
+                <button className="primary wide" onClick={handleSignIn}>
+                  Google se Sign in karo
+                </button>
+                {syncMsg && <p className="muted">{syncMsg}</p>}
+              </>
+            )}
           </section>
 
           <p className="eyebrow">PREFERENCES</p>

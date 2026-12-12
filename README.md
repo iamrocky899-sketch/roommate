@@ -88,3 +88,19 @@ computer ke IP se phone browser me kholo.
 - Analytics off ka switch milega
 - Account delete = data sach me delete
 - UPI PIN app kabhi nahi dekhega, paisa hold nahi hoga
+
+## ☁️ Live sync (v1.1.0)
+
+Settings me **Google se sign in** karo — groups Firebase (project
+`roommate-98e3a`, free Spark plan) me live sync ho jate hain. Dost
+**invite code** se join karke wahi hisaab apne phone par live dekhta hai.
+Bina sign in ke app pura local chalta hai (offline bhi).
+
+**Ek baar ke setup steps (developer ke liye):**
+
+1. Firebase Console → Firestore Database → **Rules** me repo ki
+   `firestore.rules` file paste karke **Publish** karo (production mode
+   locked hota hai, bina rules ke sync nahi hoga).
+2. Firebase Console → Authentication → Settings → **Authorized domains**
+   me `iamrocky899-sketch.github.io` add karo, warna GitHub Pages par
+   Google sign-in block hoga.
