@@ -78,8 +78,12 @@ function groupDoc(group, uid) {
   // Receipt photos live in the receipts subcollection; the group doc only
   // carries hasReceipt so it stays far under the 1MB doc limit.
   const memberUidList = (group.members ?? []).map((m) => m.uid).filter(Boolean);
+  // Creator ki uid hamesha saath jaye — delete ka haq rules me isi se
+  // check hota hai. Creator member ki uid pata ho to wahi creatorUid hai.
+  const creatorMember = (group.members ?? []).find((m) => m.id === group.creatorId);
   return {
     ...rest,
+    creatorUid: group.creatorUid ?? creatorMember?.uid ?? null,
     expenses: (group.expenses ?? []).map(expenseForCloud),
     inviteCode: group.code,
     memberUids: [...new Set([...memberUidList, uid])],
@@ -95,10 +99,12 @@ export async function deleteCloudGroup(group) {
     const snap = await getDocs(collection(db, 'groups', group.id, 'receipts'));
     await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
   } catch { /* receipts may not exist / rules not published yet */ }
-  await deleteDoc(doc(db, 'groups', group.id));
+  // Invite code group se pehle: uske rules group doc ko get() karte hain,
+  // group pehle ud gaya to code delete nahi hoga.
   if (group.code) {
     try { await deleteDoc(doc(db, 'inviteCodes', group.code)); } catch { /* already gone */ }
   }
+  await deleteDoc(doc(db, 'groups', group.id));
 }
 
 export async function uploadGroup(group, uid) {
@@ -180,6 +186,9 @@ export function mergeGroups(local, remote) {
         .filter((e) => e.receipt).map((e) => [e.id, e.receipt]));
       byId.set(r.id, {
         ...r,
+        // Creator fields kabhi khoye nahi: remote me na hon to local wale rakho.
+        creatorId: r.creatorId ?? l?.creatorId ?? null,
+        creatorUid: r.creatorUid ?? l?.creatorUid ?? null,
         expenses: (r.expenses ?? []).map((e) => (receipts.has(e.id)
           ? { ...e, receipt: receipts.get(e.id), hasReceipt: true }
           : { ...e, hasReceipt: Boolean(e.hasReceipt) })),

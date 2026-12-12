@@ -21,7 +21,10 @@ dekho kaun kisko kitna dega, aur UPI se settle karo. No ads, no limits.
   partial/paid, pending summary), food contribution (fixed-daily ₹/din
   ya on-demand), grocery list (tick karke kharcha banao), receipt photo
   attach (group ke sab members ko dikhti hai), WhatsApp payment reminders, Home par Pending Dues card
-- Admin role: group banane wala admin — member remove / group delete
+- Admin role: group banane wala admin — member remove
+- Group delete sirf **creator** kar sakta hai (baad me add hua member nahi);
+  delete se pehle baki **sab members remove karna mandatory** hai — popup
+  remaining members dikhata hai, balance baki ho to pehle settle karna hoga
 - Excel (.xls) export + JSON backup export/import (Drive me rakh sakte ho)
 - Lightweight, dark/light/system theme
 - Paise ka hisaab integer paise me, unit tests ke saath

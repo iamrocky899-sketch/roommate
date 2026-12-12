@@ -17,9 +17,20 @@ export function normalizeGroup(g, fallbackAdminId) {
     .map((m) => ({ ...m, name: typeof m.name === 'string' && m.name.trim() ? m.name : 'Dost' }));
   const h = g.household && typeof g.household === 'object' ? g.household : {};
   const food = h.food && typeof h.food === 'object' ? h.food : {};
+  const adminId = g.adminId ?? fallbackAdminId ?? members[0]?.id ?? null;
+  // Creator = jisne group banaya. Purane groups me creatorId nahi hota:
+  // tab admin (agar wo member hai) warna pehla member creator mana jayega.
+  const creatorId = members.some((m) => m.id === g.creatorId) ? g.creatorId
+    : members.some((m) => m.id === adminId) ? adminId
+    : members[0]?.id ?? null;
+  const creatorMember = members.find((m) => m.id === creatorId);
+  const creatorUid = typeof g.creatorUid === 'string' && g.creatorUid
+    ? g.creatorUid : creatorMember?.uid ?? null;
   return {
     ...g,
     members,
+    creatorId,
+    creatorUid,
     expenses: (Array.isArray(g.expenses) ? g.expenses : [])
       .filter((e) => e && e.id && Number.isFinite(e.amountPaise) && Array.isArray(e.shares))
       .map((e) => ({ ...e, desc: e.desc ?? 'Kharcha', category: e.category ?? 'Other',
@@ -28,7 +39,7 @@ export function normalizeGroup(g, fallbackAdminId) {
       .filter((x) => x && x.id && Number.isFinite(x.amountPaise)),
     chat: (Array.isArray(g.chat) ? g.chat : []).filter((x) => x && x.id && typeof x.text === 'string'),
     recurring: Array.isArray(g.recurring) ? g.recurring : [],
-    adminId: g.adminId ?? fallbackAdminId ?? members[0]?.id ?? null,
+    adminId,
     household: {
       rent: Array.isArray(h.rent) ? h.rent : [],
       grocery: Array.isArray(h.grocery) ? h.grocery : [],
@@ -41,6 +52,24 @@ export function normalizeGroup(g, fallbackAdminId) {
       },
     },
   };
+}
+
+// Sirf group banane wala (creator) hi group delete kar sakta hai.
+// Local member id ya Firebase uid — dono me se koi match ho to creator hai
+// (dusre phone par local id alag ho sakta hai, uid wahi rehta hai).
+export function isGroupCreator(group, meId, uid) {
+  if (!group) return false;
+  const g = normalizeGroup(group);
+  if (meId && g.creatorId === meId) return true;
+  if (uid && g.creatorUid && g.creatorUid === uid) return true;
+  const creator = g.members.find((m) => m.id === g.creatorId);
+  return Boolean(uid && creator?.uid && creator.uid === uid);
+}
+
+// Delete se pehle hatane wale baki members (creator ko chhodkar sab).
+export function membersBlockingDelete(group) {
+  const g = normalizeGroup(group);
+  return g.members.filter((m) => m.id !== g.creatorId);
 }
 
 export const isValidPeriod = (p) => /^\d{4}-(0[1-9]|1[0-2])$/.test(p ?? '');

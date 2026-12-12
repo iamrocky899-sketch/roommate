@@ -113,3 +113,41 @@ test('backup round-trip and validation', () => {
   const fixed = parseBackup(JSON.stringify({ ...state, activeGroupId: 'gone' }));
   assert.equal(fixed.activeGroupId, 'g1');
 });
+
+test('creator tracking: new, legacy migration, delete blockers', async () => {
+  const { isGroupCreator, membersBlockingDelete } = await import('./household.js');
+  // Naya group: creatorId/creatorUid saath aaye to wahi rahe.
+  const g = normalizeGroup({
+    id: 'g', adminId: 'a', creatorId: 'a', creatorUid: 'uid-a',
+    members: [{ id: 'a', name: 'Rocky', uid: 'uid-a' }, { id: 'b', name: 'Amit', uid: 'uid-b' }],
+  });
+  assert.equal(g.creatorId, 'a');
+  assert.equal(g.creatorUid, 'uid-a');
+  assert.ok(isGroupCreator(g, 'a', null));
+  assert.ok(isGroupCreator(g, 'dusra-local-id', 'uid-a')); // dusra phone, uid match
+  assert.ok(!isGroupCreator(g, 'b', 'uid-b')); // baad me add hua member
+  assert.deepEqual(membersBlockingDelete(g).map((m) => m.id), ['b']);
+
+  // Purana group bina creator fields: admin hi creator, uid member se mile.
+  const legacy = normalizeGroup({
+    id: 'g2', adminId: 'b',
+    members: [{ id: 'a', name: 'Rocky' }, { id: 'b', name: 'Amit', uid: 'uid-b' }],
+  }, 'a');
+  assert.equal(legacy.creatorId, 'b');
+  assert.equal(legacy.creatorUid, 'uid-b');
+  assert.ok(!isGroupCreator(legacy, 'a', null));
+
+  // Admin bhi na ho/member na ho: pehla member creator.
+  const noAdmin = normalizeGroup({
+    id: 'g3', adminId: 'boss',
+    members: [{ id: 'a', name: 'Rocky' }, { id: 'b', name: 'Amit' }],
+  }, 'me');
+  assert.equal(noAdmin.creatorId, 'a');
+  assert.equal(noAdmin.creatorUid, null);
+
+  // Creator akela reh jaye to delete blockers khaali.
+  const solo = normalizeGroup({
+    id: 'g4', creatorId: 'a', members: [{ id: 'a', name: 'Rocky' }],
+  });
+  assert.deepEqual(membersBlockingDelete(solo), []);
+});

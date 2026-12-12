@@ -8,6 +8,7 @@ import {
   emptyHousehold, normalizeGroup, isValidPeriod, rentPending, rentStatus,
   rentSummary, applyRentPayment, foodSummary, pendingDues,
   whatsappReminderUrl, groupToExcelHtml, makeBackup, parseBackup,
+  isGroupCreator, membersBlockingDelete,
 } from './lib/household.js';
 import { LANGS, makeT } from './lib/i18n.js';
 import { APP_ICON } from './lib/icon.js';
@@ -42,6 +43,8 @@ function emptyGroup({ name, type, members }) {
   return {
     id: uid(), name, type, code: inviteCode(), members,
     adminId: members[0]?.id ?? null,
+    creatorId: members[0]?.id ?? null,
+    creatorUid: members[0]?.uid ?? null,
     expenses: [], settlements: [], chat: [], recurring: [],
     household: emptyHousehold(),
   };
@@ -159,6 +162,7 @@ export default function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [showInviteQr, setShowInviteQr] = useState(false);
   const [helpModal, setHelpModal] = useState(null);
+  const [deleteModal, setDeleteModal] = useState(null); // {type, member?}
   const [notifPerm, setNotifPerm] = useState(
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
   const t = makeT(state.lang);
@@ -211,10 +215,16 @@ export default function App() {
           setState((st) => ({
             ...st,
             me: { ...st.me, uid: cloudUser.uid },
-            groups: st.groups.map((g) => ({
-              ...g,
-              members: g.members.map((m) => (m.id === st.me.id ? { ...m, uid: cloudUser.uid } : m)),
-            })),
+            groups: st.groups.map((g) => {
+              const ng = normalizeGroup(g, st.me.id);
+              return {
+                ...ng,
+                // Main creator hoon to meri Firebase uid creatorUid banegi,
+                // taaki dusre phone par bhi delete ka haq sirf mujhe rahe.
+                creatorUid: ng.creatorId === st.me.id ? cloudUser.uid : ng.creatorUid,
+                members: ng.members.map((m) => (m.id === st.me.id ? { ...m, uid: cloudUser.uid } : m)),
+              };
+            }),
           }));
         }
         const cloud = cloudRef.current ?? await loadCloud();
@@ -395,6 +405,7 @@ export default function App() {
   const myBalance = balances[state.me.id] ?? 0;
   const allSettled = payments.length === 0 && group.expenses.length > 0;
   const isAdmin = group.adminId === state.me.id;
+  const isCreator = isGroupCreator(group, state.me.id, cloudUser?.uid ?? state.me.uid);
   const dues = state.groups.flatMap((g) => pendingDues(g).map((d) => ({
     ...d, groupId: g.id, groupName: g.name,
     memberName: g.members.find((m) => m.id === d.memberId)?.name ?? '—',
@@ -596,12 +607,18 @@ export default function App() {
     } catch (err) { window.alert(`Backup import nahi hua: ${err.message}`); }
   };
   const removeMember = (member) => {
-    if (!isAdmin || member.id === state.me.id) return;
-    if ((balances[member.id] ?? 0) !== 0) {
-      window.alert(`${member.name} ka balance ${formatINR(balances[member.id])} baki hai — pehle settle karo, phir remove hoga.`);
+    if ((!isAdmin && !isCreator) || member.id === state.me.id) return;
+    if (member.id === group.creatorId) {
+      setDeleteModal({ type: 'creator-remove', member });
       return;
     }
-    if (!window.confirm(`${member.name} ko "${group.name}" se remove karein? Purana hisaab history me rahega.`)) return;
+    if ((balances[member.id] ?? 0) !== 0) {
+      setDeleteModal({ type: 'balance', member });
+      return;
+    }
+    setDeleteModal({ type: 'remove-confirm', member });
+  };
+  const confirmRemoveMember = (member) => {
     updateGroup((g) => ({
       ...g,
       members: g.members.filter((m) => m.id !== member.id),
@@ -609,22 +626,45 @@ export default function App() {
         ...r, participantIds: (r.participantIds ?? []).filter((id) => id !== member.id),
       })),
     }));
+    setDeleteModal(null);
   };
-  const deleteGroup = () => {
-    if (!isAdmin) return;
-    if (state.groups.length <= 1) { window.alert('Aakhri group delete nahi hoga — pehle ek aur group banao.'); return; }
-    if (!window.confirm(`"${group.name}" group hamesha ke liye delete karein? Iska saara hisaab ud jayega.`)) return;
+  // Group delete ke niyam: (1) sirf creator delete kar sakta hai,
+  // (2) pehle baki sab members remove karna mandatory hai.
+  const requestDeleteGroup = () => {
+    setMenuOpen(false);
+    if (!isCreator) { setDeleteModal({ type: 'not-creator' }); return; }
+    if (membersBlockingDelete(group).length) {
+      setDeleteModal({ type: 'members-remain' });
+      return;
+    }
+    if (state.groups.length <= 1) { setDeleteModal({ type: 'last-group' }); return; }
+    setDeleteModal({ type: 'confirm' });
+  };
+  const confirmDeleteGroup = () => {
+    if (!isCreator || membersBlockingDelete(group).length) {
+      setDeleteModal({ type: isCreator ? 'members-remain' : 'not-creator' });
+      return;
+    }
     if (cloudUser) {
-      loadCloud().then((cloud) => cloud.deleteCloudGroup(group)).catch(() => {});
+      loadCloud().then((cloud) => cloud.deleteCloudGroup(group)).catch(() => {
+        setSyncMsg('⚠️ Cloud se group delete nahi ho paya — internet/rules check karo.');
+      });
     }
     setState((st) => {
       const groups = st.groups.filter((g) => g.id !== group.id);
-      return { ...st, groups, activeGroupId: groups[0].id,
+      return { ...st, groups, activeGroupId: groups[0]?.id ?? st.activeGroupId,
         deletedGroupIds: [...(st.deletedGroupIds ?? []), group.id] };
     });
-    setMenuOpen(false); setView(null); setTab('groups');
+    setDeleteModal(null); setMenuOpen(false); setView(null); setTab('groups');
   };
-
+  const goToMembers = () => {
+    setDeleteModal(null);
+    setTab('groups'); setView('group'); setGroupSeg('expenses');
+    setTimeout(() => {
+      document.getElementById('members-section')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+  };
   const searchResults = query.trim() ? {
     groups: state.groups.filter((g) => g.name.toLowerCase().includes(query.toLowerCase())),
     expenses: state.groups.flatMap((g) => g.expenses
@@ -854,7 +894,7 @@ export default function App() {
                     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
                   }}>💬 WhatsApp par invite bhejo</button>
                   <button onClick={() => { setMenuOpen(false); goTab('settings'); }}>ℹ️ About App</button>
-                  {isAdmin && <button onClick={deleteGroup}>🗑️ Group delete karo (Admin)</button>}
+                  {isCreator && <button onClick={requestDeleteGroup}>🗑️ Group delete karo</button>}
                 </span>
               )}
             </span>
@@ -864,7 +904,7 @@ export default function App() {
             <p className="eyebrow">SPENT THIS MONTH</p>
             <h2 className="spending-amount">{formatINR(groupMonthSpent)}</h2>
             <p className="muted">
-              {group.type} · {t('inviteCode')} <strong>{group.code}</strong> · 👑 Admin: {nameOf(group.adminId)}{isAdmin ? ' (tum)' : ''} · tumhara balance{' '}
+              {group.type} · {t('inviteCode')} <strong>{group.code}</strong> · 👑 Admin: {nameOf(group.adminId)}{isAdmin ? ' (tum)' : ''} · 🏠 Creator: {nameOf(group.creatorId)}{isCreator ? ' (tum)' : ''} · tumhara balance{' '}
               <strong className={myBalance >= 0 ? 'pos' : 'neg'}>
                 {myBalance >= 0 ? '+' : '−'}{formatINR(Math.abs(myBalance))}
               </strong>
@@ -954,7 +994,7 @@ export default function App() {
 
               <Members
                 group={group} meId={state.me.id} balances={balances} t={t}
-                isAdmin={isAdmin} onRemove={removeMember}
+                isAdmin={isAdmin || isCreator} onRemove={removeMember}
                 onAdd={(name) => updateGroup((g) => ({ ...g, members: [...g.members, { id: uid(), name, upiId: '' }] }))}
                 onUpi={(id, upiId) => updateGroup((g) => ({
                   ...g, members: g.members.map((m) => (m.id === id ? { ...m, upiId } : m)),
@@ -1248,7 +1288,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.3.0</p>
+            <p className="muted">Split Expenses · Version 1.3.1</p>
             <p>Roommates, doston aur family ke beech kharcha baantne ka
               simple app — group banao, kharcha add karo, dekho kaun
               kisko kitna dega, aur UPI se settle karo.</p>
@@ -1273,8 +1313,98 @@ export default function App() {
               }
             }}>🗑️ Delete data (is phone se)</button>
           </section>
-          <p className="muted small center">RoomMate 1.3.0 · Developer: Rakibul Islam (Rocky)</p>
+          <p className="muted small center">RoomMate 1.3.1 · Developer: Rakibul Islam (Rocky)</p>
         </main>
+      )}
+
+      {deleteModal && (
+        <div className="modal-backdrop" onClick={() => setDeleteModal(null)}>
+          <section className="card modal" role="dialog" aria-modal="true"
+            onClick={(e) => e.stopPropagation()}>
+            {deleteModal.type === 'not-creator' && (
+              <>
+                <h3>🔒 Group delete nahi hoga</h3>
+                <p>Sirf group banane wala hi group delete kar sakta hai.</p>
+                <p className="muted">Is group ke creator <strong>{nameOf(group.creatorId)}</strong> hain.
+                  Baad me add hue members group delete nahi kar sakte.</p>
+                <button className="primary wide" onClick={() => setDeleteModal(null)}>Samajh gaya</button>
+              </>
+            )}
+            {deleteModal.type === 'members-remain' && (
+              <>
+                <h3>👥 Pehle members remove karo</h3>
+                <p>Group delete karne se pehle sab members ko remove karna zaroori hai.</p>
+                <p className="muted">Abhi ye {membersBlockingDelete(group).length} member(s) group me hain.
+                  Ek-ek karke sabko remove karo — jiska balance baki hai, use pehle settle karna hoga.</p>
+                {membersBlockingDelete(group).map((m) => (
+                  <div className="row" key={m.id}>
+                    <span>{m.name}</span>
+                    <strong className={(balances[m.id] ?? 0) === 0 ? 'pos' : 'neg'}>
+                      {(balances[m.id] ?? 0) === 0
+                        ? 'Balance saaf ✅'
+                        : `Balance baki: ${formatINR(balances[m.id])}`}
+                    </strong>
+                  </div>
+                ))}
+                <button className="primary wide" onClick={goToMembers}>Members remove karne jao</button>
+                <button className="ghost wide" onClick={() => setDeleteModal(null)}>Cancel</button>
+              </>
+            )}
+            {deleteModal.type === 'balance' && deleteModal.member && (
+              <>
+                <h3>⚖️ Pehle settle karo</h3>
+                <p><strong>{deleteModal.member.name}</strong> ka balance{' '}
+                  <strong>{formatINR(balances[deleteModal.member.id] ?? 0)}</strong> baki hai —
+                  pehle settle karo, tabhi remove hoga. Hisaab adhoora chhodkar
+                  member remove nahi hota.</p>
+                <button className="primary wide" onClick={() => {
+                  setDeleteModal(null); setTab('groups'); setView('settle');
+                }}>Settle karne jao</button>
+                <button className="ghost wide" onClick={() => setDeleteModal(null)}>Cancel</button>
+              </>
+            )}
+            {deleteModal.type === 'creator-remove' && deleteModal.member && (
+              <>
+                <h3>🏠 Creator remove nahi hoga</h3>
+                <p><strong>{deleteModal.member.name}</strong> is group ke creator hain —
+                  creator ko group se remove nahi kiya ja sakta.</p>
+                <button className="primary wide" onClick={() => setDeleteModal(null)}>Samajh gaya</button>
+              </>
+            )}
+            {deleteModal.type === 'remove-confirm' && deleteModal.member && (
+              <>
+                <h3>👤 Member remove karein?</h3>
+                <p><strong>{deleteModal.member.name}</strong> ko "{group.name}" se remove karein?
+                  Purana hisaab history me rahega, lekin unka group access khatm ho jayega.</p>
+                <button className="danger wide"
+                  onClick={() => confirmRemoveMember(deleteModal.member)}>Haan, remove karo</button>
+                <button className="ghost wide" onClick={() => setDeleteModal(null)}>Cancel</button>
+              </>
+            )}
+            {deleteModal.type === 'last-group' && (
+              <>
+                <h3>🏠 Aakhri group hai</h3>
+                <p>Ye tumhara aakhri group hai — pehle ek aur group banao,
+                  phir ise delete kar sakte ho.</p>
+                <button className="primary wide" onClick={() => {
+                  setDeleteModal(null); setShowNewGroup(true);
+                }}>Naya group banao</button>
+                <button className="ghost wide" onClick={() => setDeleteModal(null)}>Cancel</button>
+              </>
+            )}
+            {deleteModal.type === 'confirm' && (
+              <>
+                <h3>🗑️ Group delete karein?</h3>
+                <p>"{group.name}" group hamesha ke liye delete ho jayega —
+                  iska saara hisaab, chat aur receipt photos ud jayenge.
+                  Ye wapas nahi aayega.</p>
+                <button className="danger wide" onClick={confirmDeleteGroup}>
+                  Haan, group delete karo</button>
+                <button className="ghost wide" onClick={() => setDeleteModal(null)}>Cancel</button>
+              </>
+            )}
+          </section>
+        </div>
       )}
 
       {helpModal && (
@@ -1420,7 +1550,7 @@ function NewGroup({ onCreate, onCancel }) {
 function Members({ group, meId, balances, t, onAdd, onUpi, isAdmin, onRemove }) {
   const [name, setName] = useState('');
   return (
-    <section className="card">
+    <section className="card" id="members-section">
       <h3>{t('membersTitle')}</h3>
       {group.members.map((m) => (
         <div className="row" key={m.id}>
@@ -1435,6 +1565,7 @@ function Members({ group, meId, balances, t, onAdd, onUpi, isAdmin, onRemove }) 
               {formatINR(balances[m.id] ?? 0)}
             </strong>
             {group.adminId === m.id && <span className="muted small"> 👑 Admin</span>}
+            {group.creatorId === m.id && <span className="muted small"> 🏠 Creator</span>}
             {isAdmin && m.id !== meId && (
               <> <button className="ghost small" onClick={() => onRemove(m)}>Remove</button></>
             )}

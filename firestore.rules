@@ -10,6 +10,16 @@ service cloud.firestore {
       return request.auth != null && request.auth.uid in data.memberUids;
     }
 
+    // Creator fields ek baar set ho jayein to badle nahi ja sakte —
+    // koi member khud ko creator bana kar group delete nahi kar sakta.
+    // (Purane docs me field na ho to pehli baar set ho sakta hai.)
+    function creatorUnchanged() {
+      return (resource.data.get('creatorUid', null) == null
+              || request.resource.data.get('creatorUid', null) == resource.data.creatorUid)
+        && (resource.data.get('creatorId', null) == null
+              || request.resource.data.get('creatorId', null) == resource.data.creatorId);
+    }
+
     match /groups/{groupId} {
       allow read: if isMember(resource.data);
       allow create: if isMember(request.resource.data);
@@ -17,13 +27,18 @@ service cloud.firestore {
       // hai jab uske paas group ka sahi invite code ho (inviteCodes me
       // wahi code is group ki taraf ishara karta ho) aur wo sirf apni
       // uid jode.
-      allow update: if isMember(resource.data)
+      allow update: if creatorUnchanged() && (isMember(resource.data)
         || (request.auth != null
             && request.auth.uid in request.resource.data.memberUids
             && !(request.auth.uid in resource.data.memberUids)
             && request.resource.data.inviteCode == resource.data.inviteCode
-            && get(/databases/$(database)/documents/inviteCodes/$(resource.data.inviteCode)).data.groupId == groupId);
-      allow delete: if isMember(resource.data);
+            && get(/databases/$(database)/documents/inviteCodes/$(resource.data.inviteCode)).data.groupId == groupId));
+      // Group delete sirf creator kar sakta hai. Purane docs jinme
+      // creatorUid hai hi nahi, unme legacy fallback: koi bhi member.
+      allow delete: if request.auth != null
+        && (resource.data.get('creatorUid', null) != null
+            ? request.auth.uid == resource.data.creatorUid
+            : isMember(resource.data));
 
       // Shared receipt photos: sirf group members.
       match /receipts/{expenseId} {
