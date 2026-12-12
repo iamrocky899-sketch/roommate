@@ -6,6 +6,7 @@ import {
 } from './lib/money.js';
 import { LANGS, makeT } from './lib/i18n.js';
 import { APP_ICON } from './lib/icon.js';
+import QRCode from 'qrcode';
 
 const STORAGE_KEY = 'roommate-v1';
 const CATEGORIES = ['Khana', 'Grocery', 'Rent', 'Bijli', 'Travel', 'Other'];
@@ -191,6 +192,14 @@ export default function App() {
           </section>
 
           {allSettled && <Celebration />}
+
+          <section className="card">
+            <h3>📷 Group Invite QR</h3>
+            <QrImage
+              value={`RoomMate group "${group.name}" join karo, invite code: ${group.code}`}
+              label={`Scan karke join karo · Code: ${group.code}`}
+            />
+          </section>
 
           <section className="card">
             <h3>{t('whoPaysWhom')}</h3>
@@ -845,9 +854,28 @@ function Activity({ group, nameOf, t }) {
   );
 }
 
+function QrImage({ value, size = 200, label }) {
+  const [src, setSrc] = useState('');
+  useEffect(() => {
+    let live = true;
+    QRCode.toDataURL(value, { width: size, margin: 2 })
+      .then((url) => { if (live) setSrc(url); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [value, size]);
+  if (!src) return null;
+  return (
+    <div className="qr-box">
+      <img src={src} alt={label || 'QR code'} width={size} height={size} />
+      {label && <p className="muted">{label}</p>}
+    </div>
+  );
+}
+
 function SettleRow({ payment, fromName, toName, toUpi, onUpiSave, onDone }) {
   const [upi, setUpi] = useState(toUpi);
   const [partial, setPartial] = useState('');
+  const [showQr, setShowQr] = useState(false);
   const payAmount = partial ? Math.min(toPaise(partial), payment.amountPaise) : payment.amountPaise;
   return (
     <div className="settle-row">
@@ -868,6 +896,19 @@ function SettleRow({ payment, fromName, toName, toUpi, onUpiSave, onDone }) {
         </a>
         <button className="ghost" onClick={() => onDone(payAmount)}>Paid mark karo</button>
       </div>
+      {upi.trim() && (
+        <div className="row">
+          <button className="ghost wide" onClick={() => setShowQr((v) => !v)}>
+            {showQr ? 'QR chhupao' : '📷 QR dikhao — scan karke pay karo'}
+          </button>
+        </div>
+      )}
+      {showQr && upi.trim() && (
+        <QrImage
+          value={upiLink({ upiId: upi.trim(), name: toName, amountPaise: payAmount })}
+          label={`${toName} ko ${formatINR(payAmount)} — kisi bhi UPI app se scan karo`}
+        />
+      )}
     </div>
   );
 }
