@@ -1,35 +1,45 @@
 rules_version = '2';
 
-// RoomMate (roommate-98e3a) — publish in Firebase Console:
-// Firestore Database -> Rules -> paste this -> Publish.
+// RoomMate (roommate-98e3a) — group data kabhi expose nahi hoga:
+// sirf group members hi padh/likh sakte hain. Join sirf sahi invite
+// code se hota hai (code match rules me check hota hai).
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // A group is readable/writable only by signed-in users whose uid is in
-    // memberUids. Joining = adding your own uid (request.resource check),
-    // which is why update allows uid in the NEW memberUids list.
-    match /groups/{groupId} {
-      allow read: if request.auth != null
-        && request.auth.uid in resource.data.memberUids;
-      allow create: if request.auth != null
-        && request.auth.uid in request.resource.data.memberUids;
-      allow update: if request.auth != null
-        && (request.auth.uid in resource.data.memberUids
-            || request.auth.uid in request.resource.data.memberUids);
-      allow delete: if request.auth != null
-        && request.auth.uid in resource.data.memberUids;
+    function isMember(data) {
+      return request.auth != null && request.auth.uid in data.memberUids;
+    }
 
-      // Shared receipt photos: only group members can read/write them.
+    match /groups/{groupId} {
+      allow read: if isMember(resource.data);
+      allow create: if isMember(request.resource.data);
+      // Member update kar sakta hai. Bahar wala sirf tab join kar sakta
+      // hai jab uske paas group ka sahi invite code ho (inviteCodes me
+      // wahi code is group ki taraf ishara karta ho) aur wo sirf apni
+      // uid jode.
+      allow update: if isMember(resource.data)
+        || (request.auth != null
+            && request.auth.uid in request.resource.data.memberUids
+            && !(request.auth.uid in resource.data.memberUids)
+            && request.resource.data.inviteCode == resource.data.inviteCode
+            && get(/databases/$(database)/documents/inviteCodes/$(resource.data.inviteCode)).data.groupId == groupId);
+      allow delete: if isMember(resource.data);
+
+      // Shared receipt photos: sirf group members.
       match /receipts/{expenseId} {
         allow read, write: if request.auth != null
           && request.auth.uid in get(/databases/$(database)/documents/groups/$(groupId)).data.memberUids;
       }
     }
 
-    // Invite-code lookup: any signed-in user may read a code to find the
-    // group; signed-in users may write codes (group owners publish theirs).
+    // Invite code lookup: signed-in user code padh sakta hai (join ke
+    // liye), lekin code likh/badla sirf us group ka member sakta hai.
     match /inviteCodes/{code} {
-      allow read, write: if request.auth != null;
+      allow read: if request.auth != null;
+      allow create: if request.auth != null
+        && request.auth.uid in get(/databases/$(database)/documents/groups/$(request.resource.data.groupId)).data.memberUids;
+      allow update, delete: if request.auth != null
+        && request.auth.uid in get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.memberUids;
     }
   }
 }
