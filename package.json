@@ -1,0 +1,21 @@
+{
+  "dependencies": {
+    "firebase": "^13.5.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.4.1",
+    "vite": "^6.3.5"
+  },
+  "name": "roommate",
+  "private": true,
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite",
+    "preview": "vite preview",
+    "test": "node --test src/lib/money.test.js"
+  },
+  "type": "module",
+  "version": "0.2.0"
+}

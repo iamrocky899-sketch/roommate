@@ -1,0 +1,159 @@
+// RoomMate money engine. All amounts are integer paise — never floats.
+
+export function toPaise(rupees) {
+  const n = Number(rupees);
+  if (!Number.isFinite(n) || n < 0) throw new Error('Invalid amount');
+  return Math.round(n * 100);
+}
+
+export function formatINR(paise) {
+  const sign = paise < 0 ? '-' : '';
+  const abs = Math.abs(paise);
+  const rupees = Math.floor(abs / 100);
+  const rem = abs % 100;
+  const grouped = rupees.toLocaleString('en-IN');
+  return rem === 0
+    ? `${sign}₹${grouped}`
+    : `${sign}₹${grouped}.${String(rem).padStart(2, '0')}`;
+}
+
+// Split totalPaise equally among memberIds. Remainder paise go to the
+// first members so the shares always add up exactly to the total.
+export function splitEqual(totalPaise, memberIds) {
+  if (memberIds.length === 0) throw new Error('No members to split among');
+  const base = Math.floor(totalPaise / memberIds.length);
+  let remainder = totalPaise - base * memberIds.length;
+  return memberIds.map((memberId) => {
+    const extra = remainder > 0 ? 1 : 0;
+    remainder -= extra;
+    return { memberId, sharePaise: base + extra };
+  });
+}
+
+// Split by exact amounts (paise). Must add up to the total.
+export function splitExact(totalPaise, entries) {
+  const sum = entries.reduce((a, e) => a + e.sharePaise, 0);
+  if (sum !== totalPaise) throw new Error('Exact shares must add up to the total');
+  return entries;
+}
+
+// Split by percentage (numbers that add up to 100).
+export function splitPercent(totalPaise, entries) {
+  const pctSum = entries.reduce((a, e) => a + e.percent, 0);
+  if (Math.abs(pctSum - 100) > 0.001) throw new Error('Percentages must add up to 100');
+  const shares = entries.map((e) => ({
+    memberId: e.memberId,
+    sharePaise: Math.floor((totalPaise * e.percent) / 100),
+  }));
+  let remainder = totalPaise - shares.reduce((a, s) => a + s.sharePaise, 0);
+  for (let i = 0; remainder > 0; i = (i + 1) % shares.length) {
+    shares[i].sharePaise += 1;
+    remainder -= 1;
+  }
+  return shares;
+}
+
+// Net balance per member: positive = should receive, negative = should pay.
+// expenses: [{ payerId, amountPaise, shares: [{ memberId, sharePaise }] }]
+// settlements: [{ fromId, toId, amountPaise }]
+export function computeBalances(memberIds, expenses, settlements) {
+  const bal = Object.fromEntries(memberIds.map((id) => [id, 0]));
+  for (const exp of expenses) {
+    bal[exp.payerId] = (bal[exp.payerId] ?? 0) + exp.amountPaise;
+    for (const s of exp.shares) {
+      bal[s.memberId] = (bal[s.memberId] ?? 0) - s.sharePaise;
+    }
+  }
+  for (const st of settlements) {
+    bal[st.fromId] = (bal[st.fromId] ?? 0) + st.amountPaise;
+    bal[st.toId] = (bal[st.toId] ?? 0) - st.amountPaise;
+  }
+  return bal;
+}
+
+// Fewest payments that clear all balances (greedy debtor/creditor match).
+export function simplifyDebts(balances) {
+  const debtors = [];
+  const creditors = [];
+  for (const [id, amount] of Object.entries(balances)) {
+    if (amount < 0) debtors.push({ id, amount: -amount });
+    else if (amount > 0) creditors.push({ id, amount });
+  }
+  debtors.sort((a, b) => b.amount - a.amount);
+  creditors.sort((a, b) => b.amount - a.amount);
+
+  const payments = [];
+  let i = 0;
+  let j = 0;
+  while (i < debtors.length && j < creditors.length) {
+    const pay = Math.min(debtors[i].amount, creditors[j].amount);
+    if (pay > 0) {
+      payments.push({ fromId: debtors[i].id, toId: creditors[j].id, amountPaise: pay });
+    }
+    debtors[i].amount -= pay;
+    creditors[j].amount -= pay;
+    if (debtors[i].amount === 0) i += 1;
+    if (creditors[j].amount === 0) j += 1;
+  }
+  return payments;
+}
+
+// UPI deep link. RoomMate never sees the PIN and never holds money —
+// the user's own UPI app (GPay/PhonePe/Paytm) completes the payment.
+export function upiLink({ upiId, name, amountPaise, note }) {
+  const params = new URLSearchParams({
+    pa: upiId,
+    pn: name || 'RoomMate',
+    am: (amountPaise / 100).toFixed(2),
+    cu: 'INR',
+    tn: note || 'RoomMate settle up',
+  });
+  return `upi://pay?${params.toString()}`;
+}
+
+export function inviteCode() {
+  const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i += 1) {
+    code += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return code;
+}
+
+// Total spent per category, biggest first. For the insights card.
+export function categoryTotals(expenses) {
+  const totals = {};
+  for (const e of expenses) {
+    totals[e.category] = (totals[e.category] ?? 0) + e.amountPaise;
+  }
+  return Object.entries(totals)
+    .map(([category, totalPaise]) => ({ category, totalPaise }))
+    .sort((a, b) => b.totalPaise - a.totalPaise);
+}
+
+function csvCell(value) {
+  const s = String(value ?? '');
+  return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+}
+
+// Expenses as CSV text (Excel/Sheets ready). Amounts in rupees.
+export function expensesToCsv(expenses, nameOf) {
+  const header = 'Date,Description,Category,Paid By,Amount (INR),Split Type,Shares';
+  const lines = expenses.map((e) => {
+    const shares = e.shares
+      .map((s) => `${nameOf(s.memberId)}: ${(s.sharePaise / 100).toFixed(2)}`)
+      .join('; ');
+    return [
+      new Date(e.createdAt).toISOString().slice(0, 10),
+      e.desc,
+      e.category,
+      nameOf(e.payerId),
+      (e.amountPaise / 100).toFixed(2),
+      e.splitType ?? 'equal',
+      shares,
+    ]
+      .map(csvCell)
+      .join(',');
+  });
+  return [header, ...lines].join('\n');
+}
