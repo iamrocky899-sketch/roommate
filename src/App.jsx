@@ -70,28 +70,87 @@ function applyRecurring(state) {
   return changed ? { ...state, groups } : state;
 }
 
+const DEFAULT_SETTINGS = {
+  appearance: 'dark', sound: false, email: '', notifDismissed: false,
+  notif: { expenses: true, settlements: true, groups: true, reminders: true },
+};
+
+function groupBalances(g) {
+  return computeBalances(g.members.map((m) => m.id), g.expenses, g.settlements);
+}
+function initials(name) {
+  return name.trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase() || '?';
+}
+const AVATAR_COLORS = ['#2563eb', '#7c3aed', '#0891b2', '#db2777', '#ea580c', '#16a34a'];
+function Avatar({ name, size = 40 }) {
+  const idx = [...name].reduce((a, c) => a + c.charCodeAt(0), 0) % AVATAR_COLORS.length;
+  return (
+    <span className="avatar" style={{ width: size, height: size, background: AVATAR_COLORS[idx], fontSize: size * 0.38 }}>
+      {initials(name)}
+    </span>
+  );
+}
+function beep() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator(); const gain = ctx.createGain();
+    osc.frequency.value = 880; gain.gain.value = 0.08;
+    osc.connect(gain); gain.connect(ctx.destination);
+    osc.start(); osc.stop(ctx.currentTime + 0.12);
+  } catch { /* no audio */ }
+}
+
 export default function App() {
   const [state, setState] = useState(() => {
     const loaded = loadState();
-    return loaded ? applyRecurring(loaded)
+    const base = loaded ? applyRecurring(loaded)
       : { me: null, lang: 'hinglish', groups: [], activeGroupId: null };
+    return { ...base, settings: { ...DEFAULT_SETTINGS, ...(base.settings ?? {}),
+      notif: { ...DEFAULT_SETTINGS.notif, ...(base.settings?.notif ?? {}) } } };
   });
   const [tab, setTab] = useState('home');
+  const [view, setView] = useState(null); // null | 'group' | 'add' | 'settle'
   const [showNewGroup, setShowNewGroup] = useState(false);
+  const [showJoin, setShowJoin] = useState(false);
+  const [joinCode, setJoinCode] = useState('');
+  const [joinMsg, setJoinMsg] = useState('');
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const [prefill, setPrefill] = useState(null);
+  const [groupSeg, setGroupSeg] = useState('expenses');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [showInviteQr, setShowInviteQr] = useState(false);
+  const [helpModal, setHelpModal] = useState(null);
+  const [notifPerm, setNotifPerm] = useState(
+    typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
   const t = makeT(state.lang);
+  const settings = state.settings;
 
   useEffect(() => {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   }, [state]);
 
+  useEffect(() => {
+    const apply = () => {
+      const dark = settings.appearance === 'dark' ||
+        (settings.appearance === 'system' &&
+          window.matchMedia('(prefers-color-scheme: dark)').matches);
+      document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+    };
+    apply();
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    mq.addEventListener?.('change', apply);
+    return () => mq.removeEventListener?.('change', apply);
+  }, [settings.appearance]);
+
   const group = state.groups.find((g) => g.id === state.activeGroupId) ?? state.groups[0];
   const updateGroup = (fn) =>
     setState((s) => ({ ...s, groups: s.groups.map((g) => (g.id === group.id ? fn(g) : g)) }));
+  const setSettings = (patch) =>
+    setState((s) => ({ ...s, settings: { ...s.settings, ...patch } }));
+  const playSound = () => { if (settings.sound) beep(); };
 
-  const balances = useMemo(
-    () => (group ? computeBalances(group.members.map((m) => m.id), group.expenses, group.settlements) : {}),
-    [group],
-  );
+  const balances = useMemo(() => (group ? groupBalances(group) : {}), [group]);
   const payments = useMemo(() => simplifyDebts(balances), [balances]);
 
   if (!state.me || !group) {
@@ -101,7 +160,7 @@ export default function App() {
           const me = { id: uid(), name: myName, upiId: myUpi };
           const members = [me, ...friendNames.map((name) => ({ id: uid(), name, upiId: '' }))];
           const g = emptyGroup({ name: groupName, type: groupType, members });
-          setState({ me, lang: 'hinglish', groups: [g], activeGroupId: g.id });
+          setState((s) => ({ ...s, me, lang: 'hinglish', groups: [g], activeGroupId: g.id }));
         }}
       />
     );
@@ -111,6 +170,71 @@ export default function App() {
   const upiOf = (id) => group.members.find((m) => m.id === id)?.upiId ?? '';
   const myBalance = balances[state.me.id] ?? 0;
   const allSettled = payments.length === 0 && group.expenses.length > 0;
+
+  // Across all groups (Home)
+  const totalBalance = state.groups.reduce(
+    (sum, g) => sum + (groupBalances(g)[state.me.id] ?? 0), 0);
+  const now = new Date();
+  const monthName = now.toLocaleDateString('en-IN', { month: 'long' }).toUpperCase();
+  const monthSpending = state.groups.reduce((sum, g) => sum + g.expenses
+    .filter((e) => {
+      const d = new Date(e.createdAt);
+      return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
+    })
+    .reduce((s2, e) => s2 + (e.shares.find((sh) => sh.memberId === state.me.id)?.sharePaise ?? 0), 0), 0);
+  const groupMonthSpent = group.expenses
+    .filter((e) => {
+      const d = new Date(e.createdAt);
+      return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
+    })
+    .reduce((s2, e) => s2 + e.amountPaise, 0);
+  const standings = state.groups.flatMap((g) => {
+    const nm = (id) => g.members.find((m) => m.id === id)?.name ?? '—';
+    return simplifyDebts(groupBalances(g)).map((p) => ({
+      ...p, groupId: g.id, groupName: g.name, fromName: nm(p.fromId), toName: nm(p.toId),
+    }));
+  });
+
+  const openGroup = (id, seg = 'expenses') => {
+    setState((s) => ({ ...s, activeGroupId: id }));
+    setGroupSeg(seg); setView('group'); setTab('groups'); setMenuOpen(false);
+  };
+  const goTab = (next) => { setTab(next); setView(null); setMenuOpen(false); playSound(); };
+  const openAdd = (pre = null) => { setPrefill(pre); setView('add'); };
+
+  const requestNotifications = async () => {
+    if (typeof Notification === 'undefined') return;
+    try {
+      const perm = await Notification.requestPermission();
+      setNotifPerm(perm);
+      if (perm === 'granted') {
+        new Notification('RoomMate notifications on 🔔', {
+          body: 'Ab kharcha add ya settle hone par khabar milegi.',
+        });
+      }
+    } catch { /* unsupported */ }
+  };
+
+  const joinGroup = () => {
+    const code = joinCode.trim().toUpperCase();
+    const found = state.groups.find((g) => g.code === code);
+    if (found) {
+      setJoinMsg(''); setShowJoin(false); setJoinCode('');
+      openGroup(found.id);
+    } else {
+      setJoinMsg('Ye code is phone ke kisi group se match nahi hua. Dost ke group me live join Firebase sync ke saath aayega — tab tak code sambhal kar rakho, ya apna group banao aur doston ko naam se add karo.');
+    }
+  };
+
+  const exportCsv = (g = group) => {
+    const nm = (id) => g.members.find((m) => m.id === id)?.name ?? '—';
+    const blob = new Blob([expensesToCsv(g.expenses, nm)], { type: 'text/csv' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `roommate-${g.name.toLowerCase().replace(/\s+/g, '-')}.csv`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
 
   const exportPdf = () => {
     const rows = group.expenses.map((e) =>
@@ -129,42 +253,115 @@ export default function App() {
       <h2>Kharche</h2><table><tr><th>Date</th><th>Kharcha</th><th>Category</th><th>Kisne diya</th><th>Amount</th></tr>${rows}</table>
       <h2>Balance</h2><table>${balRows}</table>
       <h2>Kaun kisko dega</h2><table>${payRows || '<tr><td>Sab settle hai 🎉</td></tr>'}</table>
+      <p>Developer: Rakibul Islam (Rocky) · RoomMate — free &amp; open source</p>
       </body></html>`);
     w.document.close();
     w.focus();
     w.print();
   };
 
+  const importCsv = async (file) => {
+    if (!file) return;
+    const text = await file.text();
+    const lines = text.split(/\r?\n/).filter((l) => l.trim());
+    const parseLine = (line) => {
+      const cells = []; let cur = ''; let quoted = false;
+      for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        if (quoted) {
+          if (ch === '"' && line[i + 1] === '"') { cur += '"'; i += 1; }
+          else if (ch === '"') quoted = false;
+          else cur += ch;
+        } else if (ch === '"') quoted = true;
+        else if (ch === ',') { cells.push(cur); cur = ''; }
+        else cur += ch;
+      }
+      cells.push(cur);
+      return cells.map((c) => c.trim());
+    };
+    const header = parseLine(lines[0] ?? '').map((h) => h.toLowerCase());
+    const idx = (names) => header.findIndex((h) => names.some((n) => h.includes(n)));
+    const iDesc = idx(['description', 'desc', 'title', 'name']);
+    const iAmt = idx(['amount', 'total']);
+    const iCat = idx(['category']);
+    const iPayer = idx(['paid by', 'payer', 'paidby']);
+    const iDate = idx(['date']);
+    if (iDesc < 0 || iAmt < 0) { window.alert('CSV me Description aur Amount columns chahiye.'); return; }
+    const imported = [];
+    for (const line of lines.slice(1)) {
+      const cells = parseLine(line);
+      const amountPaise = toPaise(cells[iAmt]);
+      if (!cells[iDesc] || !(amountPaise > 0)) continue;
+      const payer = group.members.find(
+        (m) => m.name.toLowerCase() === (cells[iPayer] ?? '').toLowerCase());
+      const when = iDate >= 0 ? Date.parse(cells[iDate]) : NaN;
+      imported.push({
+        id: uid(), desc: cells[iDesc],
+        category: CATEGORIES.includes(cells[iCat]) ? cells[iCat] : 'Other',
+        payerId: payer?.id ?? state.me.id, amountPaise, splitType: 'equal',
+        shares: splitEqual(amountPaise, group.members.map((m) => m.id)),
+        comments: [], createdAt: Number.isNaN(when) ? Date.now() : when,
+      });
+    }
+    if (!imported.length) { window.alert('CSV se koi kharcha import nahi hua.'); return; }
+    updateGroup((g) => ({ ...g, expenses: [...g.expenses, ...imported] }));
+    window.alert(`${imported.length} kharche "${group.name}" me import ho gaye ✅`);
+  };
+
+  const shareStandingsWhatsApp = () => {
+    const lines = standings.length
+      ? standings.map((p) => `${p.fromName} → ${p.toName}: ${formatINR(p.amountPaise)} (${p.groupName})`)
+      : ['Sab settle hai 🎉'];
+    const text = `🏠 RoomMate hisaab\n${lines.join('\n')}`;
+    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
+  };
+
+  const searchResults = query.trim() ? {
+    groups: state.groups.filter((g) => g.name.toLowerCase().includes(query.toLowerCase())),
+    expenses: state.groups.flatMap((g) => g.expenses
+      .filter((e) => `${e.desc} ${e.category}`.toLowerCase().includes(query.toLowerCase()))
+      .map((e) => ({ ...e, groupId: g.id, groupName: g.name }))),
+  } : { groups: [], expenses: [] };
+
+  const expenseRowProps = (e) => ({
+    expense: e, nameOf, meId: state.me.id, t, paidByLabel: t('paidBy'),
+    onDelete: () => updateGroup((g) => ({ ...g, expenses: g.expenses.filter((x) => x.id !== e.id) })),
+    onComment: (text) => updateGroup((g) => ({
+      ...g,
+      expenses: g.expenses.map((x) => x.id === e.id
+        ? { ...x, comments: [...(x.comments ?? []), { id: uid(), authorId: state.me.id, text, createdAt: Date.now() }] }
+        : x),
+    })),
+  });
+
   return (
     <div className="app">
       <header className="topbar">
-        <div>
-          <select
-            className="group-switcher" value={group.id} aria-label="Group"
-            onChange={(e) => { setState((s) => ({ ...s, activeGroupId: e.target.value })); setTab('home'); }}
-          >
-            {state.groups.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
-          </select>
-          <p>{group.type} · {t('inviteCode')} <strong>{group.code}</strong></p>
-        </div>
-        <div className="top-actions">
-          <select
-            className="lang-select" value={state.lang} aria-label="Language"
-            onChange={(e) => setState((s) => ({ ...s, lang: e.target.value }))}
-          >
-            {LANGS.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
-          </select>
-          <button className="ghost" onClick={() => setShowNewGroup((v) => !v)}>{t('newGroup')}</button>
-          <button
-            className="ghost"
-            onClick={() => {
-              const text = `RoomMate group "${group.name}" join karo, code: ${group.code}`;
-              window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
-            }}
->{t('invite')}</button>
-          <button className="ghost" onClick={() => setTab('about')} aria-label={t('about')}>ℹ️</button>
-        </div>
+        <button className="brand" onClick={() => goTab('home')}>
+          <img src={APP_ICON} alt="RoomMate" width="40" height="40" />
+          <span>Room<strong>Mate</strong></span>
+        </button>
+        <button className="icon-btn" aria-label="Search" onClick={() => setSearchOpen((v) => !v)}>🔍</button>
       </header>
+
+      {searchOpen && (
+        <section className="card search-card">
+          <input autoFocus placeholder="Group ya kharcha khojo…" value={query}
+            onChange={(e) => setQuery(e.target.value)} />
+          {query.trim() && searchResults.groups.length === 0 && searchResults.expenses.length === 0 &&
+            <p className="muted">Kuch nahi mila.</p>}
+          {searchResults.groups.map((g) => (
+            <button key={g.id} className="search-hit" onClick={() => { setSearchOpen(false); openGroup(g.id); }}>
+              👥 {g.name} <span className="muted">· {g.members.length} members</span>
+            </button>
+          ))}
+          {searchResults.expenses.slice(0, 10).map((e) => (
+            <button key={e.id} className="search-hit" onClick={() => { setSearchOpen(false); openGroup(e.groupId); }}>
+              🧾 {e.desc} <span className="muted">· {e.groupName} · {formatINR(e.amountPaise)}</span>
+            </button>
+          ))}
+        </section>
+      )}
 
       {showNewGroup && (
         <NewGroup
@@ -178,118 +375,299 @@ export default function App() {
             const g = emptyGroup({ name: groupName, type: groupType, members });
             setState((s) => ({ ...s, groups: [...s.groups, g], activeGroupId: g.id }));
             setShowNewGroup(false);
-            setTab('home');
+            setTab('groups'); setView('group'); setGroupSeg('expenses');
           }}
         />
       )}
 
-      {tab === 'home' && (
+      {showJoin && (
+        <section className="card">
+          <h3>👥 Join Group</h3>
+          <label>Invite code dalo
+            <input value={joinCode} autoFocus placeholder="Jaise K7PX2A"
+              onChange={(e) => setJoinCode(e.target.value.toUpperCase())} />
+          </label>
+          {joinMsg && <p className="muted">{joinMsg}</p>}
+          <div className="row">
+            <button className="ghost" onClick={() => { setShowJoin(false); setJoinMsg(''); }}>Cancel</button>
+            <button className="primary" disabled={!joinCode.trim()} onClick={joinGroup}>Join Karo</button>
+          </div>
+        </section>
+      )}
+
+      {/* ---------- HOME ---------- */}
+      {tab === 'home' && !view && (
         <main>
-          <section className={`balance-card ${myBalance >= 0 ? 'positive' : 'negative'}`}>
-            <p>{myBalance >= 0 ? t('youReceive') : t('youPay')}</p>
-            <h2>{formatINR(Math.abs(myBalance))}</h2>
-            <p className="muted">{group.members.length} {t('members')} · {group.expenses.length} {t('expenses')}</p>
+          <p className="eyebrow">TOTAL BALANCE</p>
+          <h1 className={`total-balance ${totalBalance >= 0 ? 'pos' : 'neg'}`}>
+            {totalBalance >= 0 ? '+' : '−'}{formatINR(Math.abs(totalBalance))} <span className="trend">↗</span>
+          </h1>
+          <p className="muted">{totalBalance >= 0 ? t('youReceive') : t('youPay')} · sab groups milakar</p>
+          <span className="pill-badge">✨ {state.groups.length} Active Group{state.groups.length === 1 ? '' : 's'}</span>
+
+          <div className="big-actions">
+            <button className="primary big" onClick={() => setShowNewGroup(true)}>＋ Create Group</button>
+            <button className="ghost big" onClick={() => setShowJoin(true)}>👥 Join Group</button>
+          </div>
+
+          <section className="card">
+            <div className="row">
+              <span className="eyebrow">YOUR SPENDING · {monthName}</span>
+              <button className="link-btn" onClick={() => openGroup(group.id, 'analytics')}>Open</button>
+            </div>
+            <h2 className="spending-amount">{formatINR(monthSpending)}</h2>
+            <p className="muted">
+              {monthSpending > 0
+                ? 'Is mahine tumhara hissa, sab groups milakar.'
+                : 'Is mahine abhi kuch add nahi hua.'}
+            </p>
           </section>
+
+          {notifPerm !== 'granted' && !settings.notifDismissed && (
+            <section className="card">
+              <div className="notif-head">
+                <span className="notif-bell">🔔</span>
+                <strong>Kharcha add ho ya koi paisa wapas kare, tumhe turant khabar milegi</strong>
+              </div>
+              <div className="row">
+                <button className="ghost" onClick={() => setSettings({ notifDismissed: true })}>Not now</button>
+                <button className="primary" onClick={requestNotifications}>Turn on notifications</button>
+              </div>
+            </section>
+          )}
+
+          <h2 className="section-title">Recent Standings</h2>
+          {standings.length === 0 ? (
+            <section className="card center"><p className="muted">Sabke saath hisaab barabar hai. 🎉</p></section>
+          ) : (
+            <section className="card">
+              {standings.slice(0, 8).map((p, i) => (
+                <button key={i} className="standing-row"
+                  onClick={() => { setState((s) => ({ ...s, activeGroupId: p.groupId })); setTab('groups'); setView('settle'); }}>
+                  <Avatar name={p.fromName} size={36} />
+                  <span className="standing-text">
+                    <strong>{p.fromName}</strong> → <strong>{p.toName}</strong>
+                    <span className="muted"> · {p.groupName}</span>
+                  </span>
+                  <strong>{formatINR(p.amountPaise)}</strong>
+                </button>
+              ))}
+            </section>
+          )}
+        </main>
+      )}
+
+      {/* ---------- GROUPS LIST ---------- */}
+      {tab === 'groups' && !view && (
+        <main>
+          <h1 className="page-title">Groups</h1>
+          <p className="muted">Har group ka hisaab alag, saaf aur simple.</p>
+          {state.groups.map((g) => {
+            const bal = groupBalances(g)[state.me.id] ?? 0;
+            return (
+              <button key={g.id} className="card group-card" onClick={() => openGroup(g.id)}>
+                <span className="group-card-main">
+                  <strong className="group-card-name">{g.name}</strong>
+                  <span className="muted">{g.type} · {g.members.length} members · {g.expenses.length} kharche</span>
+                  <span className="avatar-stack">
+                    {g.members.slice(0, 5).map((m) => <Avatar key={m.id} name={m.name} size={30} />)}
+                    {g.members.length > 5 && <span className="avatar more">+{g.members.length - 5}</span>}
+                  </span>
+                </span>
+                <span className={bal >= 0 ? 'pos' : 'neg'}>
+                  <strong>{bal >= 0 ? '+' : '−'}{formatINR(Math.abs(bal))}</strong>
+                  <br /><span className="muted small">{bal >= 0 ? 'milna hai' : 'dena hai'}</span>
+                </span>
+              </button>
+            );
+          })}
+          <button className="primary wide" onClick={() => setShowNewGroup(true)}>＋ Create Group</button>
+          <button className="ghost wide" onClick={() => setShowJoin(true)}>👥 Join Group (invite code)</button>
+        </main>
+      )}
+
+      {/* ---------- GROUP DETAIL ---------- */}
+      {tab === 'groups' && view === 'group' && (
+        <main>
+          <div className="group-head">
+            <button className="icon-btn" aria-label="Back" onClick={() => setView(null)}>←</button>
+            <h1 className="group-title">{group.name}</h1>
+            <span className="pill-badge">🇮🇳 INR</span>
+            <span className="menu-wrap">
+              <button className="icon-btn" aria-label="Group menu" onClick={() => setMenuOpen((v) => !v)}>⋮</button>
+              {menuOpen && (
+                <span className="menu">
+                  <button onClick={() => { setShowInviteQr((v) => !v); setMenuOpen(false); }}>📷 Invite QR / Code</button>
+                  <button onClick={() => {
+                    setMenuOpen(false);
+                    const text = `RoomMate group "${group.name}" join karo, code: ${group.code}`;
+                    window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
+                  }}>💬 WhatsApp par invite bhejo</button>
+                  <button onClick={() => { setMenuOpen(false); goTab('settings'); }}>ℹ️ About App</button>
+                </span>
+              )}
+            </span>
+          </div>
+
+          <section className="card spent-card">
+            <p className="eyebrow">SPENT THIS MONTH</p>
+            <h2 className="spending-amount">{formatINR(groupMonthSpent)}</h2>
+            <p className="muted">
+              {group.type} · {t('inviteCode')} <strong>{group.code}</strong> · tumhara balance{' '}
+              <strong className={myBalance >= 0 ? 'pos' : 'neg'}>
+                {myBalance >= 0 ? '+' : '−'}{formatINR(Math.abs(myBalance))}
+              </strong>
+            </p>
+            <div className="avatar-row">
+              {group.members.map((m) => (
+                <span key={m.id} className="avatar-with-name">
+                  <Avatar name={m.name} size={44} />
+                  <span className="small muted">{m.name}</span>
+                </span>
+              ))}
+              <button className="avatar add-person" aria-label="Add person"
+                onClick={() => document.getElementById('add-member-input')?.focus()}>👤＋</button>
+            </div>
+          </section>
+
+          {showInviteQr && (
+            <section className="card">
+              <h3>📷 Group Invite QR</h3>
+              <QrImage
+                value={`RoomMate group "${group.name}" join karo, invite code: ${group.code}`}
+                label={`Scan karke join karo · Code: ${group.code}`}
+              />
+            </section>
+          )}
 
           {allSettled && <Celebration />}
 
-          <section className="card">
-            <h3>📷 Group Invite QR</h3>
-            <QrImage
-              value={`RoomMate group "${group.name}" join karo, invite code: ${group.code}`}
-              label={`Scan karke join karo · Code: ${group.code}`}
-            />
-          </section>
+          <div className="segmented" role="tablist">
+            {[['expenses', 'Expenses'], ['analytics', 'Analytics'], ['trip', 'Trip 🎡']].map(([seg, label]) => (
+              <button key={seg} role="tab" aria-selected={groupSeg === seg}
+                className={groupSeg === seg ? 'active' : ''} onClick={() => setGroupSeg(seg)}>{label}</button>
+            ))}
+          </div>
 
-          <section className="card">
-            <h3>{t('whoPaysWhom')}</h3>
-            {payments.length === 0 ? <p className="muted">{t('allSettled')}</p> :
-              payments.map((p, i) => (
-                <div className="row" key={i}>
-                  <span><strong>{nameOf(p.fromId)}</strong> → <strong>{nameOf(p.toId)}</strong></span>
-                  <strong>{formatINR(p.amountPaise)}</strong>
-                </div>
-              ))}
-            {payments.length > 0 && (
-              <button className="primary wide" onClick={() => setTab('settle')}>{t('settleNow')}</button>
-            )}
-          </section>
+          {groupSeg === 'expenses' && (
+            <>
+              {group.members.length <= 1 && (
+                <section className="card dashed-card">
+                  <span>👤</span>
+                  <span><strong>Is group me abhi sirf tum ho</strong><br />
+                    <span className="muted">Jab baantna ho, doston ko add kar lo.</span></span>
+                  <button className="link-btn"
+                    onClick={() => document.getElementById('add-member-input')?.focus()}>Add people</button>
+                </section>
+              )}
 
-          <section className="card">
-            <h3>{t('recent')}</h3>
-            {group.expenses.length === 0 && <p className="muted">{t('noExpense')}</p>}
-            {[...group.expenses].reverse().slice(0, 15).map((e) => (
-              <ExpenseRow
-                key={e.id} expense={e} nameOf={nameOf} meId={state.me.id} t={t}
-                paidByLabel={t('paidBy')}
-                onDelete={() => updateGroup((g) => ({ ...g, expenses: g.expenses.filter((x) => x.id !== e.id) }))}
-                onComment={(text) => updateGroup((g) => ({
-                  ...g,
-                  expenses: g.expenses.map((x) => x.id === e.id
-                    ? { ...x, comments: [...(x.comments ?? []), { id: uid(), authorId: state.me.id, text, createdAt: Date.now() }] }
-                    : x),
+              {group.expenses.length === 0 ? (
+                <section className="card empty-state">
+                  <div className="empty-icon">🧾</div>
+                  <h3>Hisaab bilkul saaf hai</h3>
+                  <p className="muted">Pehla kharcha add karo, phir dikhega kaun kisko kitna dega.</p>
+                  <button className="primary big" onClick={() => openAdd()}>Add first expense</button>
+                  <div className="quick-start">
+                    <span className="muted">Quick start:</span>
+                    {[['Dinner', 'Khana'], ['Groceries', 'Grocery'], ['Cab', 'Travel'], ['Rent', 'Rent']]
+                      .map(([desc, category]) => (
+                        <button key={desc} className="chip"
+                          onClick={() => openAdd({ desc, category })}>+ {desc}</button>
+                      ))}
+                  </div>
+                </section>
+              ) : (
+                <section className="card">
+                  <h3>{t('recent')}</h3>
+                  {[...group.expenses].reverse().map((e) => (
+                    <ExpenseRow key={e.id} {...expenseRowProps(e)} />
+                  ))}
+                </section>
+              )}
+
+              <section className="card">
+                <h3>{t('whoPaysWhom')}</h3>
+                {payments.length === 0 ? <p className="muted">{t('allSettled')}</p> :
+                  payments.map((p, i) => (
+                    <div className="row" key={i}>
+                      <span><strong>{nameOf(p.fromId)}</strong> → <strong>{nameOf(p.toId)}</strong></span>
+                      <strong>{formatINR(p.amountPaise)}</strong>
+                    </div>
+                  ))}
+                {payments.length > 0 && (
+                  <button className="primary wide" onClick={() => setView('settle')}>{t('settleNow')}</button>
+                )}
+              </section>
+
+              <Recurring group={group} nameOf={nameOf} meId={state.me.id} t={t} updateGroup={updateGroup} />
+
+              <Members
+                group={group} meId={state.me.id} balances={balances} t={t}
+                onAdd={(name) => updateGroup((g) => ({ ...g, members: [...g.members, { id: uid(), name, upiId: '' }] }))}
+                onUpi={(id, upiId) => updateGroup((g) => ({
+                  ...g, members: g.members.map((m) => (m.id === id ? { ...m, upiId } : m)),
                 }))}
               />
-            ))}
-          </section>
+            </>
+          )}
 
-          {group.expenses.length > 0 && (
+          {groupSeg === 'analytics' && (
             <section className="card">
               <h3>{t('categoryWise')}</h3>
-              {categoryTotals(group.expenses).map((c) => (
-                <div className="row" key={c.category}>
-                  <span>{c.category}</span><strong>{formatINR(c.totalPaise)}</strong>
+              {group.expenses.length === 0
+                ? <p className="muted">Abhi koi kharcha nahi — pehla add karo, analytics apne aap banega.</p>
+                : categoryTotals(group.expenses).map((c) => (
+                  <div className="row" key={c.category}>
+                    <span>{c.category}</span><strong>{formatINR(c.totalPaise)}</strong>
+                  </div>
+                ))}
+              <h3 style={{ marginTop: 20 }}>Member balances</h3>
+              {group.members.map((m) => (
+                <div className="row" key={m.id}>
+                  <span><Avatar name={m.name} size={28} /> {m.name}</span>
+                  <strong className={(balances[m.id] ?? 0) >= 0 ? 'pos' : 'neg'}>
+                    {formatINR(balances[m.id] ?? 0)}
+                  </strong>
                 </div>
               ))}
-              <button className="ghost wide" onClick={() => {
-                const blob = new Blob([expensesToCsv(group.expenses, nameOf)], { type: 'text/csv' });
-                const a = document.createElement('a');
-                a.href = URL.createObjectURL(blob);
-                a.download = 'roommate-kharcha.csv';
-                a.click();
-                URL.revokeObjectURL(a.href);
-              }}>{t('csvExport')}</button>
+              <button className="ghost wide" onClick={() => exportCsv()}>{t('csvExport')}</button>
               <button className="ghost wide" onClick={exportPdf}>{t('pdfExport')}</button>
             </section>
           )}
 
-          <Recurring group={group} nameOf={nameOf} meId={state.me.id} t={t} updateGroup={updateGroup} />
-
-          <Members
-            group={group} meId={state.me.id} balances={balances} t={t}
-            onAdd={(name) => updateGroup((g) => ({ ...g, members: [...g.members, { id: uid(), name, upiId: '' }] }))}
-            onUpi={(id, upiId) => updateGroup((g) => ({
-              ...g, members: g.members.map((m) => (m.id === id ? { ...m, upiId } : m)),
-            }))}
-          />
+          {groupSeg === 'trip' && (
+            <Trip
+              group={group} meId={state.me.id} nameOf={nameOf} t={t} allSettled={allSettled}
+              onChat={(text) => updateGroup((g) => ({
+                ...g, chat: [...(g.chat ?? []), { id: uid(), authorId: state.me.id, text, createdAt: Date.now() }],
+              }))}
+            />
+          )}
         </main>
       )}
 
-      {tab === 'add' && (
-        <AddExpense
-          members={group.members} meId={state.me.id} t={t}
-          onSave={(expense) => {
-            updateGroup((g) => ({ ...g, expenses: [...g.expenses, expense] }));
-            setTab('home');
-          }}
-        />
+      {/* ---------- ADD EXPENSE ---------- */}
+      {view === 'add' && (
+        <>
+          <button className="ghost" onClick={() => { setView('group'); setTab('groups'); }}>← {group.name}</button>
+          <AddExpense
+            key={`${group.id}-${prefill?.desc ?? ''}`}
+            members={group.members} meId={state.me.id} t={t} prefill={prefill}
+            onSave={(expense) => {
+              updateGroup((g) => ({ ...g, expenses: [...g.expenses, expense] }));
+              playSound();
+              setPrefill(null); setTab('groups'); setView('group'); setGroupSeg('expenses');
+            }}
+          />
+        </>
       )}
 
-      {tab === 'trip' && (
-        <Trip
-          group={group} meId={state.me.id} nameOf={nameOf} t={t} allSettled={allSettled}
-          onChat={(text) => updateGroup((g) => ({
-            ...g, chat: [...(g.chat ?? []), { id: uid(), authorId: state.me.id, text, createdAt: Date.now() }],
-          }))}
-        />
-      )}
-
-      {tab === 'activity' && <Activity group={group} nameOf={nameOf} t={t} />}
-
-      {tab === 'settle' && (
+      {/* ---------- SETTLE ---------- */}
+      {view === 'settle' && (
         <main>
+          <button className="ghost" onClick={() => { setTab('groups'); setView('group'); }}>← {group.name}</button>
           <section className="card">
-            <h3>{t('settleUp')}</h3>
+            <h3>{t('settleUp')} · {group.name}</h3>
             {payments.length === 0 && <p className="muted">{t('allSettled')}</p>}
             {payments.map((p, i) => (
               <SettleRow
@@ -297,10 +675,13 @@ export default function App() {
                 onUpiSave={(upiId) => updateGroup((g) => ({
                   ...g, members: g.members.map((m) => (m.id === p.toId ? { ...m, upiId } : m)),
                 }))}
-                onDone={(amountPaise) => updateGroup((g) => ({
-                  ...g,
-                  settlements: [...g.settlements, { id: uid(), fromId: p.fromId, toId: p.toId, amountPaise, createdAt: Date.now() }],
-                }))}
+                onDone={(amountPaise) => {
+                  updateGroup((g) => ({
+                    ...g,
+                    settlements: [...g.settlements, { id: uid(), fromId: p.fromId, toId: p.toId, amountPaise, createdAt: Date.now() }],
+                  }));
+                  playSound();
+                }}
               />
             ))}
           </section>
@@ -323,20 +704,144 @@ export default function App() {
         </main>
       )}
 
-      {tab === 'about' && (
+      {/* ---------- ACTIVITY ---------- */}
+      {tab === 'activity' && !view && (
+        <Activity groups={state.groups} meId={state.me.id} t={t} />
+      )}
+
+      {/* ---------- SETTINGS ---------- */}
+      {tab === 'settings' && !view && (
         <main>
+          <h1 className="page-title">Settings</h1>
+
+          <section className="card profile-card">
+            <Avatar name={state.me.name} size={52} />
+            <span className="profile-fields">
+              <input aria-label="Tumhara naam" defaultValue={state.me.name}
+                onBlur={(e) => {
+                  const name = e.target.value.trim();
+                  if (!name) return;
+                  setState((s) => ({
+                    ...s, me: { ...s.me, name },
+                    groups: s.groups.map((g) => ({
+                      ...g, members: g.members.map((m) => (m.id === s.me.id ? { ...m, name } : m)),
+                    })),
+                  }));
+                }} />
+              <input aria-label="Email" placeholder="tumhara@email.com" defaultValue={settings.email}
+                onBlur={(e) => setSettings({ email: e.target.value.trim() })} />
+            </span>
+          </section>
+
+          <p className="eyebrow">PREFERENCES</p>
+          <section className="card">
+            <div className="row"><span>🎨 Appearance</span></div>
+            <div className="segmented">
+              {[['light', '☀️ Light'], ['dark', '🌙 Dark'], ['system', '◐ System']].map(([mode, label]) => (
+                <button key={mode} className={settings.appearance === mode ? 'active' : ''}
+                  onClick={() => setSettings({ appearance: mode })}>{label}</button>
+              ))}
+            </div>
+            <div className="row"><span>💱 Currency</span><strong>₹ INR</strong></div>
+            <div className="row">
+              <span>🌐 Language</span>
+              <select className="lang-select" value={state.lang} aria-label="Language"
+                onChange={(e) => setState((s) => ({ ...s, lang: e.target.value }))}>
+                {LANGS.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
+              </select>
+            </div>
+            <div className="row">
+              <span>🔊 Sound effects</span>
+              <Toggle on={settings.sound} onChange={(v) => { setSettings({ sound: v }); if (v) beep(); }} />
+            </div>
+          </section>
+
+          <p className="eyebrow">NOTIFICATIONS</p>
+          <section className="card">
+            {notifPerm !== 'granted' ? (
+              <>
+                <strong>Notifications band hain</strong>
+                <p className="muted">Dost kharcha add kare ya settle kare to khabar pao.</p>
+                <button className="primary wide" onClick={requestNotifications}>Turn on notifications</button>
+              </>
+            ) : <p>🔔 Notifications on hain.</p>}
+            {[
+              ['expenses', '🧾 Expenses', 'Tumse juda kharcha add, change, delete ya comment ho'],
+              ['settlements', '🤝 Settlements', 'Koi tumhe pay kare ya tum pay karo'],
+              ['groups', '👥 Group updates', 'Koi invite se join kare ya trip khatm ho'],
+              ['reminders', '⏰ Reminders', 'Kuch din baad bhi paisa dena baki ho'],
+            ].map(([key, label, desc]) => (
+              <div className="row" key={key}>
+                <span>{label}<br /><span className="muted small">{desc}</span></span>
+                <Toggle on={settings.notif[key]}
+                  onChange={(v) => setSettings({ notif: { ...settings.notif, [key]: v } })} />
+              </div>
+            ))}
+          </section>
+
+          <p className="eyebrow">PAYMENTS</p>
+          <section className="card">
+            <strong>📷 UPI ID</strong>
+            <p className="muted">Settle karte waqt dost tumhe seedha pay kar sakenge.</p>
+            <input placeholder="yourname@upi" defaultValue={state.me.upiId}
+              onBlur={(e) => {
+                const upiId = e.target.value.trim();
+                setState((s) => ({
+                  ...s, me: { ...s.me, upiId },
+                  groups: s.groups.map((g) => ({
+                    ...g, members: g.members.map((m) => (m.id === s.me.id ? { ...m, upiId } : m)),
+                  })),
+                }));
+              }} />
+            <button className="settings-row" onClick={shareStandingsWhatsApp}>
+              <span>💬 WhatsApp sharing<br />
+                <span className="muted small">Hisaab/standings WhatsApp par bhejo</span></span>
+              <span>›</span>
+            </button>
+          </section>
+
+          <p className="eyebrow">DATA</p>
+          <section className="card">
+            <label className="settings-row file-row">
+              <span>⬆️ Import data<br />
+                <span className="muted small">CSV file se kharche "{group.name}" me lao</span></span>
+              <span>›</span>
+              <input type="file" accept=".csv,text/csv" hidden
+                onChange={(e) => { importCsv(e.target.files?.[0]); e.target.value = ''; }} />
+            </label>
+            <button className="settings-row" onClick={() => exportCsv()}>
+              <span>⬇️ Export CSV<br /><span className="muted small">"{group.name}" ke kharche CSV me</span></span>
+              <span>›</span>
+            </button>
+            <button className="settings-row" onClick={exportPdf}>
+              <span>🖨️ Export PDF / Print<br /><span className="muted small">"{group.name}" ki report</span></span>
+              <span>›</span>
+            </button>
+          </section>
+
+          <p className="eyebrow">HELP</p>
+          <section className="card">
+            <a className="settings-row" href="mailto:iamrocky899@gmail.com?subject=RoomMate%20feedback">
+              <span>✉️ Send feedback<br /><span className="muted small">Ideas, requests, kuch bhi</span></span><span>›</span>
+            </a>
+            <button className="settings-row" onClick={() => setHelpModal('privacy')}>
+              <span>🛡️ Privacy policy</span><span>›</span>
+            </button>
+            <button className="settings-row" onClick={() => setHelpModal('terms')}>
+              <span>📜 Terms of use</span><span>›</span>
+            </button>
+          </section>
+
+          <p className="eyebrow">{t('about').toUpperCase()}</p>
           <section className="card about-card">
-            <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="112" height="112" />
+            <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
             <p className="muted">Split Expenses · Version 1.0.0</p>
             <p>Roommates, doston aur family ke beech kharcha baantne ka
               simple app — group banao, kharcha add karo, dekho kaun
               kisko kitna dega, aur UPI se settle karo.</p>
             <p><strong>No ads · No limits · Bilkul free</strong></p>
-          </section>
-          <section className="card">
-            <h3>{t('developedBy')}</h3>
-            <div className="row"><span>👨‍💻 Developer</span><strong>Rakibul Islam (Rocky)</strong></div>
+            <div className="row"><span>👨‍💻 {t('developedBy')}</span><strong>Rakibul Islam (Rocky)</strong></div>
             <div className="row"><span>🐙 GitHub</span>
               <a href="https://github.com/iamrocky899-sketch/roommate" target="_blank" rel="noreferrer">
                 iamrocky899-sketch/roommate
@@ -346,17 +851,71 @@ export default function App() {
             <p className="muted">Ye app har koi free me use, badal aur baant sakta hai.
               Made with ❤️ in Assam, India.</p>
           </section>
+
+          <section className="card">
+            <button className="danger wide" onClick={() => {
+              if (window.confirm('Pakka? Is phone ka saara RoomMate data (groups, kharche, settings) delete ho jayega.')) {
+                localStorage.removeItem(STORAGE_KEY);
+                window.location.reload();
+              }
+            }}>🗑️ Delete data (is phone se)</button>
+          </section>
+          <p className="muted small center">RoomMate 1.0.0 · Developer: Rakibul Islam (Rocky)</p>
         </main>
       )}
 
+      {helpModal && (
+        <div className="modal-backdrop" onClick={() => setHelpModal(null)}>
+          <section className="card modal" onClick={(e) => e.stopPropagation()}>
+            {helpModal === 'privacy' ? (
+              <>
+                <h3>🛡️ Privacy policy</h3>
+                <p>RoomMate tumhara data bechta nahi hai aur ads nahi dikhata.
+                  Abhi data tumhare phone/browser me hi save hota hai.
+                  UPI payment tumhare apne UPI app se hota hai — RoomMate
+                  tumhara PIN kabhi nahi dekhta aur paisa apne paas nahi rakhta.
+                  Jab cloud sync aayega, group ka data sirf us group ke
+                  members ko dikhega, public preview band rahega.</p>
+              </>
+            ) : (
+              <>
+                <h3>📜 Terms of use</h3>
+                <p>RoomMate ek free, open-source (MIT) hisaab-kitab tool hai.
+                  Ye bank ya payment service nahi hai; asli payment tumhare
+                  UPI app se hota hai. Hisaab ki sahi jaankari dalna tumhari
+                  zimmedari hai. App "jaisa hai" waisa diya jata hai, bina
+                  kisi warranty ke.</p>
+              </>
+            )}
+            <button className="primary wide" onClick={() => setHelpModal(null)}>Samajh gaya</button>
+          </section>
+        </div>
+      )}
+
+      {(tab === 'home' || tab === 'groups') && !view && (
+        <button className="add-expense-fab" onClick={() => openAdd()}>＋ ADD EXPENSE</button>
+      )}
+
       <nav className="tabbar">
-        <button className={tab === 'home' ? 'active' : ''} onClick={() => setTab('home')}>{t('home')}</button>
-        <button className={tab === 'trip' ? 'active' : ''} onClick={() => setTab('trip')}>{t('trip')}</button>
-        <button className="fab" onClick={() => setTab('add')} aria-label={t('addExpense')}>+</button>
-        <button className={tab === 'activity' ? 'active' : ''} onClick={() => setTab('activity')}>{t('activity')}</button>
-        <button className={tab === 'settle' ? 'active' : ''} onClick={() => setTab('settle')}>{t('settle')}</button>
+        {[['home', '🏠', t('home')], ['groups', '👥', 'Groups'],
+          ['activity', '🔔', t('activity')], ['settings', '⚙️', 'Settings']].map(([key, icon, label]) => (
+          <button key={key} className={tab === key && !view ? 'active' : ''} onClick={() => goTab(key)}>
+            <span className="tab-icon">{icon}</span>
+            <span>{label}</span>
+            {tab === key && !view && <span className="tab-dot" />}
+          </button>
+        ))}
       </nav>
     </div>
+  );
+}
+
+function Toggle({ on, onChange }) {
+  return (
+    <button type="button" role="switch" aria-checked={on}
+      className={`toggle ${on ? 'on' : ''}`} onClick={() => onChange(!on)}>
+      <span className="toggle-knob" />
+    </button>
   );
 }
 
@@ -383,7 +942,7 @@ function Onboarding({ onDone }) {
   const ready = myName.trim() && groupName.trim();
   return (
     <div className="app onboarding">
-      <div className="logo">🏠</div>
+      <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
       <h1>RoomMate</h1>
       <p className="muted">Kharcha baanto, hisaab saaf rakho. No ads, no limits.</p>
       <label>Tumhara naam
@@ -462,7 +1021,7 @@ function Members({ group, meId, balances, t, onAdd, onUpi }) {
         </div>
       ))}
       <div className="row">
-        <input placeholder={t('addMember')} value={name} onChange={(e) => setName(e.target.value)} />
+        <input id="add-member-input" placeholder={t('addMember')} value={name} onChange={(e) => setName(e.target.value)} />
         <button className="primary" disabled={!name.trim()} onClick={() => { onAdd(name.trim()); setName(''); }}>
           {t('add')}
         </button>
@@ -574,10 +1133,10 @@ function applyRecurringToGroup(g) {
   return wrapped.groups[0];
 }
 
-function AddExpense({ members, meId, t, onSave }) {
+function AddExpense({ members, meId, t, onSave, prefill }) {
   const [amount, setAmount] = useState('');
-  const [desc, setDesc] = useState('');
-  const [category, setCategory] = useState(CATEGORIES[0]);
+  const [desc, setDesc] = useState(prefill?.desc ?? '');
+  const [category, setCategory] = useState(prefill?.category ?? CATEGORIES[0]);
   const [payerId, setPayerId] = useState(meId);
   const [participants, setParticipants] = useState(members.map((m) => m.id));
   const [splitType, setSplitType] = useState('equal');
@@ -819,37 +1378,48 @@ function Trip({ group, meId, nameOf, t, allSettled, onChat }) {
   );
 }
 
-function Activity({ group, nameOf, t }) {
+function Activity({ groups, meId, t }) {
   const events = [];
-  for (const e of group.expenses) {
-    events.push({ id: `e-${e.id}`, at: e.createdAt, icon: e.recurring ? '🔁' : '🧾',
-      text: `${nameOf(e.payerId)} ne "${e.desc}" ke ${formatINR(e.amountPaise)} diye` });
-    for (const c of e.comments ?? []) {
-      events.push({ id: `c-${c.id}`, at: c.createdAt, icon: '💬',
-        text: `${nameOf(c.authorId)} ne "${e.desc}" par comment kiya: ${c.text}` });
+  for (const group of groups) {
+    const nameOf = (id) => group.members.find((m) => m.id === id)?.name ?? '—';
+    for (const e of group.expenses) {
+      events.push({ id: `e-${group.id}-${e.id}`, at: e.createdAt, icon: e.recurring ? '🔁' : '🧾',
+        text: `${nameOf(e.payerId)} ne "${e.desc}" ke ${formatINR(e.amountPaise)} diye`, groupName: group.name });
+      for (const c of e.comments ?? []) {
+        events.push({ id: `c-${group.id}-${c.id}`, at: c.createdAt, icon: '💬',
+          text: `${nameOf(c.authorId)} ne "${e.desc}" par comment kiya: ${c.text}`, groupName: group.name });
+      }
     }
-  }
-  for (const s of group.settlements) {
-    events.push({ id: `s-${s.id}`, at: s.createdAt, icon: '✅',
-      text: `${nameOf(s.fromId)} ne ${nameOf(s.toId)} ko ${formatINR(s.amountPaise)} settle kiye` });
-  }
-  for (const msg of group.chat ?? []) {
-    events.push({ id: `m-${msg.id}`, at: msg.createdAt, icon: '💬',
-      text: `${nameOf(msg.authorId)}: ${msg.text}` });
+    for (const st of group.settlements) {
+      events.push({ id: `s-${group.id}-${st.id}`, at: st.createdAt, icon: '✅',
+        text: `${nameOf(st.fromId)} ne ${nameOf(st.toId)} ko ${formatINR(st.amountPaise)} settle kiye`, groupName: group.name });
+    }
+    for (const msg of group.chat ?? []) {
+      events.push({ id: `m-${group.id}-${msg.id}`, at: msg.createdAt, icon: '💬',
+        text: `${nameOf(msg.authorId)}: ${msg.text}`, groupName: group.name });
+    }
   }
   events.sort((a, b) => b.at - a.at);
   return (
     <main>
-      <section className="card">
-        <h3>{t('activity')}</h3>
-        {events.length === 0 && <p className="muted">Abhi koi activity nahi.</p>}
-        {events.slice(0, 50).map((ev) => (
-          <div className="row" key={ev.id}>
-            <span>{ev.icon} {ev.text}</span>
-            <span className="muted small">{new Date(ev.at).toLocaleDateString('en-IN')}</span>
-          </div>
-        ))}
-      </section>
+      <h1 className="page-title big">{t('activity')}</h1>
+      <p className="muted">Sab groups ke kharche, settle aur baatein — ek timeline me.</p>
+      {events.length === 0 ? (
+        <section className="empty-state plain">
+          <div className="empty-icon">🗂️</div>
+          <h3>Abhi koi activity nahi</h3>
+          <p className="muted">Kharcha add karo ya settle karo, timeline yahan dikhegi.</p>
+        </section>
+      ) : (
+        <section className="card">
+          {events.slice(0, 80).map((ev) => (
+            <div className="row" key={ev.id}>
+              <span>{ev.icon} {ev.text}<br /><span className="muted small">{ev.groupName}</span></span>
+              <span className="muted small">{new Date(ev.at).toLocaleDateString('en-IN')}</span>
+            </div>
+          ))}
+        </section>
+      )}
     </main>
   );
 }
