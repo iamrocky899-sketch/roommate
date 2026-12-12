@@ -13,7 +13,7 @@ import {
 } from 'firebase/auth';
 import {
   initializeFirestore, getFirestore, persistentLocalCache,
-  doc, setDoc, getDoc, updateDoc, arrayUnion,
+  doc, setDoc, getDoc, updateDoc, deleteDoc, arrayUnion,
   collection, query, where, onSnapshot,
 } from 'firebase/firestore';
 import { firebaseConfig } from './firebaseConfig.js';
@@ -68,13 +68,25 @@ export async function signOutCloud() {
 // Strip local-only fields before writing; keep the group shape intact.
 function groupDoc(group, uid) {
   const { memberUids, ...rest } = group;
+  // Access follows current members: a removed member's uid drops out.
+  // Receipt photos stay local (Firestore 1MB doc limit).
+  const memberUidList = (group.members ?? []).map((m) => m.uid).filter(Boolean);
   return {
     ...rest,
+    expenses: (group.expenses ?? []).map(({ receipt, ...e }) => e),
     inviteCode: group.code,
-    memberUids: [...new Set([...(memberUids ?? []), uid])],
-    updatedAt: Date.now(),
+    memberUids: [...new Set([...memberUidList, uid])],
+    updatedAt: group.updatedAt ?? Date.now(),
     updatedBy: uid,
   };
+}
+
+export async function deleteCloudGroup(group) {
+  ensure();
+  await deleteDoc(doc(db, 'groups', group.id));
+  if (group.code) {
+    try { await deleteDoc(doc(db, 'inviteCodes', group.code)); } catch { /* already gone */ }
+  }
 }
 
 export async function uploadGroup(group, uid) {
@@ -108,7 +120,17 @@ export function mergeGroups(local, remote) {
   const byId = new Map(local.map((g) => [g.id, g]));
   for (const r of remote) {
     const l = byId.get(r.id);
-    if (!l || (r.updatedAt ?? 0) >= (l.updatedAt ?? 0)) byId.set(r.id, r);
+    // Strictly-newer remote wins; equal timestamps keep local (echo-safe).
+    if (!l || (r.updatedAt ?? 0) > (l.updatedAt ?? 0)) {
+      // Preserve local-only receipt photos the cloud copy doesn't carry.
+      const receipts = new Map((l?.expenses ?? [])
+        .filter((e) => e.receipt).map((e) => [e.id, e.receipt]));
+      byId.set(r.id, receipts.size ? {
+        ...r,
+        expenses: (r.expenses ?? []).map((e) =>
+          (receipts.has(e.id) ? { ...e, receipt: receipts.get(e.id) } : e)),
+      } : r);
+    }
   }
   return [...byId.values()];
 }
@@ -127,8 +149,10 @@ export async function joinByCode(code, user, me) {
   const group = { ...snap.data(), id: snap.id };
   const already = group.members?.some((m) => m.uid === user.uid);
   if (!already) {
+    const takenIds = new Set((group.members ?? []).map((m) => m.id));
+    const myId = me?.id && !takenIds.has(me.id) ? me.id : user.uid;
     group.members = [...(group.members ?? []),
-      { id: me?.id ?? user.uid, name: user.name || me?.name || 'Dost', upiId: me?.upiId ?? '', uid: user.uid }];
+      { id: myId, name: user.name || me?.name || 'Dost', upiId: me?.upiId ?? '', uid: user.uid }];
     group.updatedAt = Date.now();
     group.updatedBy = user.uid;
     await setDoc(ref, group);

@@ -1,12 +1,26 @@
 // RoomMate money engine. All amounts are integer paise — never floats.
 
 export function toPaise(rupees) {
-  const n = Number(rupees);
-  if (!Number.isFinite(n) || n < 0) throw new Error('Invalid amount');
-  return Math.round(n * 100);
+  // String-exact parse: '1.005' -> 101 (half-up), never float drift.
+  const str = String(rupees ?? '').trim().replace(/,/g, '');
+  const m = /^(\d+)(?:\.(\d+))?$/.exec(str);
+  if (!m) throw new Error('Invalid amount');
+  const whole = Number(m[1]);
+  const frac = (m[2] ?? '').padEnd(3, '0');
+  let paise = whole * 100 + Number(frac.slice(0, 2));
+  if (Number(frac[2]) >= 5) paise += 1;
+  if (!Number.isSafeInteger(paise)) throw new Error('Amount too large');
+  return paise;
+}
+
+// Safe variant for render paths: invalid input -> 0 instead of crashing.
+export function toPaiseSafe(rupees) {
+  try { return toPaise(rupees); } catch { return 0; }
 }
 
 export function formatINR(paise) {
+  if (!Number.isFinite(paise)) return '₹0';
+  paise = Math.round(paise);
   const sign = paise < 0 ? '-' : '';
   const abs = Math.abs(paise);
   const rupees = Math.floor(abs / 100);
@@ -20,6 +34,8 @@ export function formatINR(paise) {
 // Split totalPaise equally among memberIds. Remainder paise go to the
 // first members so the shares always add up exactly to the total.
 export function splitEqual(totalPaise, memberIds) {
+  if (!Number.isSafeInteger(totalPaise) || totalPaise < 0) throw new Error('Invalid total');
+  memberIds = [...new Set(memberIds)];
   if (memberIds.length === 0) throw new Error('No members to split among');
   const base = Math.floor(totalPaise / memberIds.length);
   let remainder = totalPaise - base * memberIds.length;
@@ -32,6 +48,10 @@ export function splitEqual(totalPaise, memberIds) {
 
 // Split by exact amounts (paise). Must add up to the total.
 export function splitExact(totalPaise, entries) {
+  if (!entries.length) throw new Error('No exact shares');
+  if (entries.some((e) => !Number.isSafeInteger(e.sharePaise) || e.sharePaise < 0)) {
+    throw new Error('Exact shares cannot be negative');
+  }
   const sum = entries.reduce((a, e) => a + e.sharePaise, 0);
   if (sum !== totalPaise) throw new Error('Exact shares must add up to the total');
   return entries;
@@ -39,6 +59,10 @@ export function splitExact(totalPaise, entries) {
 
 // Split by percentage (numbers that add up to 100).
 export function splitPercent(totalPaise, entries) {
+  if (!entries.length) throw new Error('No percentage shares');
+  if (entries.some((e) => !Number.isFinite(e.percent) || e.percent < 0 || e.percent > 100)) {
+    throw new Error('Percentage must be between 0 and 100');
+  }
   const pctSum = entries.reduce((a, e) => a + e.percent, 0);
   if (Math.abs(pctSum - 100) > 0.001) throw new Error('Percentages must add up to 100');
   const shares = entries.map((e) => ({
@@ -167,7 +191,9 @@ export function splitItems(items) {
   let totalPaise = 0;
   for (const item of items) {
     if (!item.memberIds?.length) throw new Error('Item has no members');
-    if (!(item.amountPaise > 0)) throw new Error('Item amount must be positive');
+    if (!Number.isSafeInteger(item.amountPaise) || item.amountPaise <= 0) {
+      throw new Error('Item amount must be positive');
+    }
     totalPaise += item.amountPaise;
     for (const s of splitEqual(item.amountPaise, item.memberIds)) {
       byMember[s.memberId] = (byMember[s.memberId] ?? 0) + s.sharePaise;

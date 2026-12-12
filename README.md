@@ -17,7 +17,13 @@ dekho kaun kisko kitna dega, aur UPI se settle karo. No ads, no limits.
 - Trip tab: group chat, who-pays-next wheel, awards, settle celebration
 - 3 languages: Hinglish / हिंदी / বাংলা
 - Category-wise kharcha insights, CSV + PDF export
-- Lightweight: poora build ~264 KB, dark mode support
+- **Ghar 🏠 module** (purane RoomMate MD se): rent ledger (mahine-wise,
+  partial/paid, pending summary), food contribution (fixed-daily ₹/din
+  ya on-demand), grocery list (tick karke kharcha banao), receipt photo
+  attach, WhatsApp payment reminders, Home par Pending Dues card
+- Admin role: group banane wala admin — member remove / group delete
+- Excel (.xls) export + JSON backup export/import (Drive me rakh sakte ho)
+- Lightweight, dark/light/system theme
 - Paise ka hisaab integer paise me, unit tests ke saath
 
 ## Free me chalao
@@ -27,8 +33,8 @@ npm install
 npm run dev
 ```
 
-Browser me khul jayega. Data abhi browser me save hota hai;
-Firebase multi-phone sync jald aa raha hai.
+Browser me khul jayega. Data phone me save hota hai; Settings me
+Google sign-in karne par Firebase se sabke phone par live sync hota hai.
 
 ## License
 
@@ -36,7 +42,7 @@ MIT — free hai, use karo, badlo, baanto. Bas license notice rakho.
 
 ---
 
-## Abhi kya bana hai (v1.0 — local-complete)
+## Abhi kya bana hai (v1.2.0)
 
 - Onboarding: naam + UPI ID, 2-step group create, doston ko naam se add
 - Invite code + WhatsApp invite share
@@ -65,17 +71,18 @@ computer ke IP se phone browser me kholo.
 
 ## Tech stack
 
-- React + Vite (Rocky ka existing stack), plain CSS, dark mode support
+- React + Vite (Rocky ka existing stack), plain CSS, dark/light theme
 - `src/lib/money.js` — split/balance/settle/UPI engine, tested
-- Aage: Capacitor se Android APK, Firebase Auth + Firestore se
-  multi-phone sync, Cloudflare Workers backend
+- `src/lib/household.js` — rent/food/grocery/backup logic, tested
+- `src/lib/cloud.js` — Firebase Auth + Firestore live sync (lazy-loaded)
+- Aage: Capacitor se Android APK, Play Store release
 
 ## Roadmap (spec: RoomMate_SplitSimple_Style_Spec.md)
 
 1. ✅ Account + multiple groups (local version)
 2. ✅ Kharcha equal/exact/percentage/item-by-item/My Treat split
 3. ✅ Balance + Settle/UPI (partial + undo sahit)
-4. ⏳ Firebase login + multi-phone sync, invite link se join
+4. ✅ Firebase login + multi-phone sync, invite code se join
 5. ✅ Comments, activity feed
 6. ✅ Recurring rent/bijli, PDF export, insights + CSV
 7. ✅ Trip chat, wheel, awards, celebration (stickers baki)
@@ -104,3 +111,14 @@ Bina sign in ke app pura local chalta hai (offline bhi).
 2. Firebase Console → Authentication → Settings → **Authorized domains**
    me `iamrocky899-sketch.github.io` add karo, warna GitHub Pages par
    Google sign-in block hoga.
+
+## 🏠 Ghar module (v1.2.0)
+
+Group ke andar **Ghar** tab: rent ledger (member × mahina, partial
+payment, WhatsApp reminder), food contribution (fixed-daily ya
+on-demand, expected vs paid), grocery list (done tick → kharcha
+banao). Kharche me receipt photo attach hoti hai (compress karke,
+~120KB). Home par **Pending Dues** card. Admin member remove / group
+delete kar sakta hai. Excel (.xls) export aur JSON backup
+export/import Settings me hai. Deep QA: 23 unit tests (money fuzz
+500 random groups sahit) — `npm test`.

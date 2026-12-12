@@ -143,3 +143,93 @@ test('computeAwards finds top payer, generous and biggest bill', () => {
   assert.equal(awards.biggestBill.desc, 'Dinner');
   assert.equal(computeAwards([]), null);
 });
+
+// ---- Deep QA: edge cases + fuzz (v1.2) ----
+import { toPaiseSafe, splitItems as splitItems2 } from './money.js';
+
+test('toPaise string-exact decimals and rejects junk', () => {
+  assert.equal(toPaise('1.005'), 101);
+  assert.equal(toPaise('0.1'), 10);
+  assert.equal(toPaise('10'), 1000);
+  assert.equal(toPaise(' 1,250.5 '), 125050);
+  assert.throws(() => toPaise('-5'));
+  assert.throws(() => toPaise('1.2.3'));
+  assert.throws(() => toPaise('abc'));
+  assert.throws(() => toPaise(''));
+  assert.equal(toPaiseSafe('1.2.3'), 0);
+  assert.equal(toPaiseSafe('-5'), 0);
+  assert.equal(toPaiseSafe(''), 0);
+});
+
+test('split guards: negative, duplicates, zero, single member', () => {
+  assert.deepEqual(splitEqual(0, ['a', 'b']).map((s) => s.sharePaise), [0, 0]);
+  assert.deepEqual(splitEqual(500, ['a']), [{ memberId: 'a', sharePaise: 500 }]);
+  assert.equal(splitEqual(100, ['a', 'a', 'b']).length, 2);
+  assert.throws(() => splitEqual(-100, ['a']));
+  assert.throws(() => splitEqual(100, []));
+  assert.throws(() => splitExact(100, [{ memberId: 'a', sharePaise: -50 }, { memberId: 'b', sharePaise: 150 }]));
+  assert.throws(() => splitExact(100, []));
+  assert.throws(() => splitPercent(100, [{ memberId: 'a', percent: 120 }, { memberId: 'b', percent: -20 }]));
+  assert.throws(() => splitPercent(100, []));
+  assert.throws(() => splitItems2([{ name: 'X', amountPaise: 0, memberIds: ['a'] }]));
+  assert.throws(() => splitItems2([]));
+});
+
+test('splitPercent decimal percents still sum exactly', () => {
+  const shares = splitPercent(10001, [
+    { memberId: 'a', percent: 33.33 },
+    { memberId: 'b', percent: 33.33 },
+    { memberId: 'c', percent: 33.34 },
+  ]);
+  assert.equal(shares.reduce((s, x) => s + x.sharePaise, 0), 10001);
+});
+
+test('formatINR survives junk input', () => {
+  assert.equal(formatINR(NaN), '₹0');
+  assert.equal(formatINR(undefined), '₹0');
+  assert.equal(formatINR(100.6), '₹1.01');
+});
+
+// Deterministic fuzz: random groups/expenses/settlements always balance
+// to zero and simplified debts fully clear everyone.
+test('fuzz: balances sum zero and debts clear (500 random groups)', () => {
+  let seed = 42;
+  const rand = () => {
+    seed = (seed * 1103515245 + 12345) % 2147483648;
+    return seed / 2147483648;
+  };
+  for (let iter = 0; iter < 500; iter += 1) {
+    const n = 2 + Math.floor(rand() * 6);
+    const members = Array.from({ length: n }, (_, i) => `m${i}`);
+    const expenses = [];
+    const expCount = Math.floor(rand() * 12);
+    for (let e = 0; e < expCount; e += 1) {
+      const amount = 1 + Math.floor(rand() * 500000);
+      const payer = members[Math.floor(rand() * n)];
+      const participants = members.filter(() => rand() > 0.3);
+      if (!participants.length) participants.push(payer);
+      const shares = splitEqual(amount, participants);
+      assert.equal(shares.reduce((s, x) => s + x.sharePaise, 0), amount);
+      expenses.push({ payerId: payer, amountPaise: amount, shares });
+    }
+    const balances = computeBalances(members, expenses, []);
+    assert.equal(Object.values(balances).reduce((a, b) => a + b, 0), 0);
+    const payments = simplifyDebts(balances);
+    assert.ok(payments.length <= Math.max(0, n - 1) || payments.length <= n);
+    for (const p of payments) {
+      assert.ok(p.amountPaise > 0);
+      assert.notEqual(p.fromId, p.toId);
+    }
+    const cleared = computeBalances(members, expenses,
+      payments.map((p) => ({ fromId: p.fromId, toId: p.toId, amountPaise: p.amountPaise })));
+    for (const id of members) assert.equal(cleared[id], 0);
+    // Partial settlements never overshoot into opposite sign beyond payment
+    if (payments.length) {
+      const first = payments[0];
+      const partial = Math.floor(first.amountPaise / 2);
+      const after = computeBalances(members, expenses,
+        [{ fromId: first.fromId, toId: first.toId, amountPaise: partial }]);
+      assert.equal(after[first.fromId], balances[first.fromId] + partial);
+    }
+  }
+});

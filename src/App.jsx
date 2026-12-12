@@ -2,8 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   toPaise, formatINR, splitEqual, splitExact, splitPercent, splitItems,
   categoryTotals, expensesToCsv, computeBalances, simplifyDebts,
-  computeAwards, upiLink, inviteCode,
+  computeAwards, upiLink, inviteCode, toPaiseSafe,
 } from './lib/money.js';
+import {
+  emptyHousehold, normalizeGroup, isValidPeriod, rentPending, rentStatus,
+  rentSummary, applyRentPayment, foodSummary, pendingDues,
+  whatsappReminderUrl, groupToExcelHtml, makeBackup, parseBackup,
+} from './lib/household.js';
 import { LANGS, makeT } from './lib/i18n.js';
 import { APP_ICON } from './lib/icon.js';
 import QRCode from 'qrcode';
@@ -21,21 +26,33 @@ const monthKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() +
 function emptyGroup({ name, type, members }) {
   return {
     id: uid(), name, type, code: inviteCode(), members,
+    adminId: members[0]?.id ?? null,
     expenses: [], settlements: [], chat: [], recurring: [],
+    household: emptyHousehold(),
   };
 }
+
+const escHtml = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 // Migrate v0.2 state { me, group, members, expenses, settlements } to
 // v1.0 { me, lang, groups: [...], activeGroupId } without losing data.
 function migrate(raw) {
-  if (!raw) return null;
-  if (Array.isArray(raw.groups)) return raw;
+  if (!raw || typeof raw !== 'object') return null;
+  if (Array.isArray(raw.groups)) {
+    const groups = raw.groups.filter((g) => g && g.id && Array.isArray(g.members) && g.members.length)
+      .map((g) => normalizeGroup(g, raw.me?.id));
+    if (!raw.me?.id || !groups.length) return null;
+    return { ...raw, groups,
+      activeGroupId: groups.some((g) => g.id === raw.activeGroupId) ? raw.activeGroupId : groups[0].id };
+  }
   if (raw.me && raw.group) {
     const g = {
       ...raw.group, members: raw.members ?? [], expenses: raw.expenses ?? [],
       settlements: raw.settlements ?? [], chat: [], recurring: [],
     };
-    return { me: raw.me, lang: 'hinglish', groups: [g], activeGroupId: g.id };
+    const ng = normalizeGroup(g, raw.me.id);
+    return { me: raw.me, lang: 'hinglish', groups: [ng], activeGroupId: ng.id };
   }
   return null;
 }
@@ -55,13 +72,16 @@ function applyRecurring(state) {
   let changed = false;
   const groups = state.groups.map((g) => {
     let expenses = g.expenses;
+    const memberIds = new Set(g.members.map((m) => m.id));
     const recurring = (g.recurring ?? []).map((r) => {
-      if (r.lastAdded !== mk && now.getDate() >= r.dayOfMonth) {
+      const participants = (r.participantIds ?? []).filter((id) => memberIds.has(id));
+      if (r.lastAdded !== mk && now.getDate() >= r.dayOfMonth &&
+          memberIds.has(r.payerId) && participants.length && r.amountPaise > 0) {
         changed = true;
         expenses = [...expenses, {
           id: uid(), desc: r.desc, category: r.category, payerId: r.payerId,
           amountPaise: r.amountPaise, splitType: 'equal',
-          shares: splitEqual(r.amountPaise, r.participantIds),
+          shares: splitEqual(r.amountPaise, participants),
           recurring: true, comments: [], createdAt: Date.now(),
         }];
         return { ...r, lastAdded: mk };
@@ -82,11 +102,11 @@ function groupBalances(g) {
   return computeBalances(g.members.map((m) => m.id), g.expenses, g.settlements);
 }
 function initials(name) {
-  return name.trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase() || '?';
+  return String(name ?? '?').trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase() || '?';
 }
 const AVATAR_COLORS = ['#2563eb', '#7c3aed', '#0891b2', '#db2777', '#ea580c', '#16a34a'];
 function Avatar({ name, size = 40 }) {
-  const idx = [...name].reduce((a, c) => a + c.charCodeAt(0), 0) % AVATAR_COLORS.length;
+  const idx = [...String(name ?? '?')].reduce((a, c) => a + c.charCodeAt(0), 0) % AVATAR_COLORS.length;
   return (
     <span className="avatar" style={{ width: size, height: size, background: AVATAR_COLORS[idx], fontSize: size * 0.38 }}>
       {initials(name)}
@@ -129,6 +149,7 @@ export default function App() {
   const t = makeT(state.lang);
   const settings = state.settings;
   const [cloudUser, setCloudUser] = useState(null);
+  const [storageError, setStorageError] = useState('');
   const [syncMsg, setSyncMsg] = useState('');
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -188,7 +209,8 @@ export default function App() {
         unwatch = cloud.watchGroups(cloudUser.uid, (remote) => {
           remote.forEach((g) => syncedRef.current.set(g.id, JSON.stringify(g)));
           setState((st) => {
-            const groups = cloud.mergeGroups(st.groups, remote);
+            const deleted = new Set(st.deletedGroupIds ?? []);
+            const groups = cloud.mergeGroups(st.groups, remote.filter((g) => !deleted.has(g.id)));
             const activeGroupId = groups.some((g) => g.id === st.activeGroupId)
               ? st.activeGroupId : groups[0]?.id ?? st.activeGroupId;
             return { ...st, groups, activeGroupId };
@@ -218,7 +240,21 @@ export default function App() {
   }, [state.groups, cloudUser]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      if (storageError) setStorageError('');
+    } catch {
+      try {
+        const slim = { ...state, groups: state.groups.map((g) => ({
+          ...g, expenses: g.expenses.map(({ receipt, ...e }) => e),
+        })) };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
+        setStorageError('⚠️ Phone storage full hai — receipt photos save nahi ho payi, baki data save hai.');
+      } catch {
+        setStorageError('⚠️ Data save nahi ho paya — phone storage full hai. Settings se JSON backup lekar kuch data delete karo.');
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state]);
 
   useEffect(() => {
@@ -234,9 +270,13 @@ export default function App() {
     return () => mq.removeEventListener?.('change', apply);
   }, [settings.appearance]);
 
-  const group = state.groups.find((g) => g.id === state.activeGroupId) ?? state.groups[0];
+  const rawGroup = state.groups.find((g) => g.id === state.activeGroupId) ?? state.groups[0];
+  const group = rawGroup ? normalizeGroup(rawGroup, state.me?.id) : rawGroup;
   const updateGroup = (fn) =>
-    setState((s) => ({ ...s, groups: s.groups.map((g) => (g.id === group.id ? fn(g) : g)) }));
+    setState((s) => ({ ...s, groups: s.groups.map((g) =>
+      (g.id === group.id
+        ? { ...normalizeGroup(fn(normalizeGroup(g, s.me?.id)), s.me?.id), updatedAt: Date.now() }
+        : g)) }));
   const setSettings = (patch) =>
     setState((s) => ({ ...s, settings: { ...s.settings, ...patch } }));
   const playSound = () => { if (settings.sound) beep(); };
@@ -261,6 +301,11 @@ export default function App() {
   const upiOf = (id) => group.members.find((m) => m.id === id)?.upiId ?? '';
   const myBalance = balances[state.me.id] ?? 0;
   const allSettled = payments.length === 0 && group.expenses.length > 0;
+  const isAdmin = group.adminId === state.me.id;
+  const dues = state.groups.flatMap((g) => pendingDues(g).map((d) => ({
+    ...d, groupId: g.id, groupName: g.name,
+    memberName: g.members.find((m) => m.id === d.memberId)?.name ?? '—',
+  })));
 
   // Across all groups (Home)
   const totalBalance = state.groups.reduce(
@@ -299,9 +344,11 @@ export default function App() {
       const perm = await Notification.requestPermission();
       setNotifPerm(perm);
       if (perm === 'granted') {
-        new Notification('RoomMate notifications on 🔔', {
-          body: 'Ab kharcha add ya settle hone par khabar milegi.',
-        });
+        try {
+          new Notification('RoomMate notifications on 🔔', {
+            body: 'Ab kharcha add ya settle hone par khabar milegi.',
+          });
+        } catch { /* mobile browsers need a service worker; permission is enough */ }
       }
     } catch { /* unsupported */ }
   };
@@ -347,18 +394,18 @@ export default function App() {
 
   const exportPdf = () => {
     const rows = group.expenses.map((e) =>
-      `<tr><td>${new Date(e.createdAt).toLocaleDateString('en-IN')}</td><td>${e.desc}</td>` +
-      `<td>${e.category}</td><td>${nameOf(e.payerId)}</td><td style="text-align:right">${formatINR(e.amountPaise)}</td></tr>`).join('');
+      `<tr><td>${new Date(e.createdAt).toLocaleDateString('en-IN')}</td><td>${escHtml(e.desc)}</td>` +
+      `<td>${escHtml(e.category)}</td><td>${escHtml(nameOf(e.payerId))}</td><td style="text-align:right">${formatINR(e.amountPaise)}</td></tr>`).join('');
     const balRows = group.members.map((m) =>
-      `<tr><td>${m.name}</td><td style="text-align:right">${formatINR(balances[m.id] ?? 0)}</td></tr>`).join('');
+      `<tr><td>${escHtml(m.name)}</td><td style="text-align:right">${formatINR(balances[m.id] ?? 0)}</td></tr>`).join('');
     const payRows = payments.map((p) =>
-      `<tr><td>${nameOf(p.fromId)} → ${nameOf(p.toId)}</td><td style="text-align:right">${formatINR(p.amountPaise)}</td></tr>`).join('');
+      `<tr><td>${escHtml(nameOf(p.fromId))} → ${escHtml(nameOf(p.toId))}</td><td style="text-align:right">${formatINR(p.amountPaise)}</td></tr>`).join('');
     const w = window.open('', '_blank');
-    if (!w) return;
-    w.document.write(`<html><head><title>RoomMate — ${group.name}</title>
+    if (!w) { window.alert('PDF ke liye browser popup allow karo, phir dobara try karo.'); return; }
+    w.document.write(`<html><head><title>RoomMate — ${escHtml(group.name)}</title>
       <style>body{font-family:system-ui;padding:24px}table{width:100%;border-collapse:collapse;margin:12px 0}
       td,th{border-bottom:1px solid #ddd;padding:8px;text-align:left}</style></head><body>
-      <h1>🏠 RoomMate — ${group.name}</h1><p>${group.type} · ${new Date().toLocaleDateString('en-IN')}</p>
+      <h1>🏠 RoomMate — ${escHtml(group.name)}</h1><p>${escHtml(group.type)} · ${new Date().toLocaleDateString('en-IN')}</p>
       <h2>Kharche</h2><table><tr><th>Date</th><th>Kharcha</th><th>Category</th><th>Kisne diya</th><th>Amount</th></tr>${rows}</table>
       <h2>Balance</h2><table>${balRows}</table>
       <h2>Kaun kisko dega</h2><table>${payRows || '<tr><td>Sab settle hai 🎉</td></tr>'}</table>
@@ -399,7 +446,7 @@ export default function App() {
     const imported = [];
     for (const line of lines.slice(1)) {
       const cells = parseLine(line);
-      const amountPaise = toPaise(cells[iAmt]);
+      const amountPaise = toPaiseSafe(cells[iAmt]);
       if (!cells[iDesc] || !(amountPaise > 0)) continue;
       const payer = group.members.find(
         (m) => m.name.toLowerCase() === (cells[iPayer] ?? '').toLowerCase());
@@ -412,9 +459,12 @@ export default function App() {
         comments: [], createdAt: Number.isNaN(when) ? Date.now() : when,
       });
     }
-    if (!imported.length) { window.alert('CSV se koi kharcha import nahi hua.'); return; }
-    updateGroup((g) => ({ ...g, expenses: [...g.expenses, ...imported] }));
-    window.alert(`${imported.length} kharche "${group.name}" me import ho gaye ✅`);
+    const fresh = imported.filter((e) => !group.expenses.some((x) =>
+      x.desc === e.desc && x.amountPaise === e.amountPaise &&
+      x.payerId === e.payerId && Math.abs(x.createdAt - e.createdAt) < 86400000));
+    if (!fresh.length) { window.alert('CSV se koi naya kharcha import nahi hua (duplicate ya kharab rows).'); return; }
+    updateGroup((g) => ({ ...g, expenses: [...g.expenses, ...fresh] }));
+    window.alert(`${fresh.length} kharche "${group.name}" me import ho gaye ✅`);
   };
 
   const shareStandingsWhatsApp = () => {
@@ -425,10 +475,67 @@ export default function App() {
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
   };
 
+  const download = (content, filename, type) => {
+    const blob = new Blob([content], { type });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  };
+  const exportExcel = (g = group) => {
+    const nm = (id) => g.members.find((m) => m.id === id)?.name ?? '—';
+    download(groupToExcelHtml(g, groupBalances(g), nm, formatINR),
+      `roommate-${g.name.toLowerCase().replace(/\s+/g, '-')}.xls`, 'application/vnd.ms-excel');
+  };
+  const exportBackup = () => download(makeBackup(state),
+    `roommate-backup-${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
+  const importBackup = async (file) => {
+    if (!file) return;
+    try {
+      const restored = parseBackup(await file.text());
+      if (!window.confirm('Backup import karne se is phone ka current RoomMate data replace ho jayega. Pakka?')) return;
+      setState(() => ({ ...restored,
+        settings: { ...DEFAULT_SETTINGS, ...(restored.settings ?? {}),
+          notif: { ...DEFAULT_SETTINGS.notif, ...(restored.settings?.notif ?? {}) } } }));
+      goTab('home');
+      window.alert('Backup import ho gaya ✅');
+    } catch (err) { window.alert(`Backup import nahi hua: ${err.message}`); }
+  };
+  const removeMember = (member) => {
+    if (!isAdmin || member.id === state.me.id) return;
+    if ((balances[member.id] ?? 0) !== 0) {
+      window.alert(`${member.name} ka balance ${formatINR(balances[member.id])} baki hai — pehle settle karo, phir remove hoga.`);
+      return;
+    }
+    if (!window.confirm(`${member.name} ko "${group.name}" se remove karein? Purana hisaab history me rahega.`)) return;
+    updateGroup((g) => ({
+      ...g,
+      members: g.members.filter((m) => m.id !== member.id),
+      recurring: g.recurring.map((r) => ({
+        ...r, participantIds: (r.participantIds ?? []).filter((id) => id !== member.id),
+      })),
+    }));
+  };
+  const deleteGroup = () => {
+    if (!isAdmin) return;
+    if (state.groups.length <= 1) { window.alert('Aakhri group delete nahi hoga — pehle ek aur group banao.'); return; }
+    if (!window.confirm(`"${group.name}" group hamesha ke liye delete karein? Iska saara hisaab ud jayega.`)) return;
+    if (cloudUser) {
+      loadCloud().then((cloud) => cloud.deleteCloudGroup(group)).catch(() => {});
+    }
+    setState((st) => {
+      const groups = st.groups.filter((g) => g.id !== group.id);
+      return { ...st, groups, activeGroupId: groups[0].id,
+        deletedGroupIds: [...(st.deletedGroupIds ?? []), group.id] };
+    });
+    setMenuOpen(false); setView(null); setTab('groups');
+  };
+
   const searchResults = query.trim() ? {
     groups: state.groups.filter((g) => g.name.toLowerCase().includes(query.toLowerCase())),
     expenses: state.groups.flatMap((g) => g.expenses
-      .filter((e) => `${e.desc} ${e.category}`.toLowerCase().includes(query.toLowerCase()))
+      .filter((e) => `${escHtml(e.desc)} ${escHtml(e.category)}`.toLowerCase().includes(query.toLowerCase()))
       .map((e) => ({ ...e, groupId: g.id, groupName: g.name }))),
   } : { groups: [], expenses: [] };
 
@@ -453,6 +560,8 @@ export default function App() {
         <button className="icon-btn" aria-label="Search" onClick={() => setSearchOpen((v) => !v)}>🔍</button>
       </header>
 
+      {storageError && <section className="card"><p className="neg">{storageError}</p></section>}
+
       {searchOpen && (
         <section className="card search-card">
           <input autoFocus placeholder="Group ya kharcha khojo…" value={query}
@@ -465,7 +574,7 @@ export default function App() {
             </button>
           ))}
           {searchResults.expenses.slice(0, 10).map((e) => (
-            <button key={e.id} className="search-hit" onClick={() => { setSearchOpen(false); openGroup(e.groupId); }}>
+            <button key={`${e.groupId}-${e.id}`} className="search-hit" onClick={() => { setSearchOpen(false); openGroup(e.groupId); }}>
               🧾 {e.desc} <span className="muted">· {e.groupName} · {formatINR(e.amountPaise)}</span>
             </button>
           ))}
@@ -545,6 +654,33 @@ export default function App() {
             </section>
           )}
 
+          {dues.length > 0 && (
+            <>
+              <h2 className="section-title">⏰ Pending Dues</h2>
+              <section className="card">
+                {dues.slice(0, 8).map((d) => (
+                  <div className="row" key={`${d.groupId}-${d.id}`}>
+                    <span>
+                      <strong>{d.memberName}</strong> · {d.kind === 'rent' ? '🏠 Rent' : '🍲 Food'} {d.period}
+                      <br /><span className="muted small">{d.groupName}</span>
+                    </span>
+                    <span>
+                      <strong className="neg">{formatINR(d.amountPaise)}</strong>{' '}
+                      {d.memberId !== state.me.id && (
+                        <a className="ghost small button-link" target="_blank" rel="noreferrer"
+                          href={whatsappReminderUrl({
+                            name: d.memberName, amountText: formatINR(d.amountPaise),
+                            what: d.kind === 'rent' ? `rent (${d.period})` : `food contribution (${d.period})`,
+                            groupName: d.groupName,
+                          })}>💬 Reminder</a>
+                      )}
+                    </span>
+                  </div>
+                ))}
+              </section>
+            </>
+          )}
+
           <h2 className="section-title">Recent Standings</h2>
           {standings.length === 0 ? (
             <section className="card center"><p className="muted">Sabke saath hisaab barabar hai. 🎉</p></section>
@@ -613,6 +749,7 @@ export default function App() {
                     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
                   }}>💬 WhatsApp par invite bhejo</button>
                   <button onClick={() => { setMenuOpen(false); goTab('settings'); }}>ℹ️ About App</button>
+                  {isAdmin && <button onClick={deleteGroup}>🗑️ Group delete karo (Admin)</button>}
                 </span>
               )}
             </span>
@@ -622,7 +759,7 @@ export default function App() {
             <p className="eyebrow">SPENT THIS MONTH</p>
             <h2 className="spending-amount">{formatINR(groupMonthSpent)}</h2>
             <p className="muted">
-              {group.type} · {t('inviteCode')} <strong>{group.code}</strong> · tumhara balance{' '}
+              {group.type} · {t('inviteCode')} <strong>{group.code}</strong> · 👑 Admin: {nameOf(group.adminId)}{isAdmin ? ' (tum)' : ''} · tumhara balance{' '}
               <strong className={myBalance >= 0 ? 'pos' : 'neg'}>
                 {myBalance >= 0 ? '+' : '−'}{formatINR(Math.abs(myBalance))}
               </strong>
@@ -652,7 +789,7 @@ export default function App() {
           {allSettled && <Celebration />}
 
           <div className="segmented" role="tablist">
-            {[['expenses', 'Expenses'], ['analytics', 'Analytics'], ['trip', 'Trip 🎡']].map(([seg, label]) => (
+            {[['expenses', 'Expenses'], ['ghar', 'Ghar 🏠'], ['analytics', 'Analytics'], ['trip', 'Trip 🎡']].map(([seg, label]) => (
               <button key={seg} role="tab" aria-selected={groupSeg === seg}
                 className={groupSeg === seg ? 'active' : ''} onClick={() => setGroupSeg(seg)}>{label}</button>
             ))}
@@ -708,16 +845,33 @@ export default function App() {
                 )}
               </section>
 
-              <Recurring group={group} nameOf={nameOf} meId={state.me.id} t={t} updateGroup={updateGroup} />
+              <Recurring key={group.id} group={group} nameOf={nameOf} meId={state.me.id} t={t} updateGroup={updateGroup} />
 
               <Members
                 group={group} meId={state.me.id} balances={balances} t={t}
+                isAdmin={isAdmin} onRemove={removeMember}
                 onAdd={(name) => updateGroup((g) => ({ ...g, members: [...g.members, { id: uid(), name, upiId: '' }] }))}
                 onUpi={(id, upiId) => updateGroup((g) => ({
                   ...g, members: g.members.map((m) => (m.id === id ? { ...m, upiId } : m)),
                 }))}
               />
             </>
+          )}
+
+          {groupSeg === 'ghar' && (
+            <Household key={group.id} group={group} meId={state.me.id} isAdmin={isAdmin}
+              nameOf={nameOf} updateGroup={updateGroup}
+              onConvertGrocery={(item, amountPaise) => updateGroup((g) => ({
+                ...g,
+                expenses: [...g.expenses, {
+                  id: uid(), desc: `Grocery: ${item.name}`, category: 'Grocery',
+                  payerId: item.boughtBy ?? state.me.id, amountPaise, splitType: 'equal',
+                  shares: splitEqual(amountPaise, g.members.map((m) => m.id)),
+                  comments: [], createdAt: Date.now(),
+                }],
+                household: { ...g.household, grocery: g.household.grocery.map((x) =>
+                  (x.id === item.id ? { ...x, expenseAdded: true } : x)) },
+              }))} />
           )}
 
           {groupSeg === 'analytics' && (
@@ -740,6 +894,7 @@ export default function App() {
                 </div>
               ))}
               <button className="ghost wide" onClick={() => exportCsv()}>{t('csvExport')}</button>
+              <button className="ghost wide" onClick={() => exportExcel()}>📗 Excel Export (.xls)</button>
               <button className="ghost wide" onClick={exportPdf}>{t('pdfExport')}</button>
             </section>
           )}
@@ -826,7 +981,7 @@ export default function App() {
           <section className="card profile-card">
             <Avatar name={state.me.name} size={52} />
             <span className="profile-fields">
-              <input aria-label="Tumhara naam" defaultValue={state.me.name}
+              <input key={state.me.name} aria-label="Tumhara naam" defaultValue={state.me.name}
                 onBlur={(e) => {
                   const name = e.target.value.trim();
                   if (!name) return;
@@ -921,7 +1076,7 @@ export default function App() {
           <section className="card">
             <strong>📷 UPI ID</strong>
             <p className="muted">Settle karte waqt dost tumhe seedha pay kar sakenge.</p>
-            <input placeholder="yourname@upi" defaultValue={state.me.upiId}
+            <input key={state.me.upiId} placeholder="yourname@upi" defaultValue={state.me.upiId}
               onBlur={(e) => {
                 const upiId = e.target.value.trim();
                 setState((s) => ({
@@ -955,6 +1110,20 @@ export default function App() {
               <span>🖨️ Export PDF / Print<br /><span className="muted small">"{group.name}" ki report</span></span>
               <span>›</span>
             </button>
+            <button className="settings-row" onClick={() => exportExcel()}>
+              <span>📗 Export Excel (.xls)<br /><span className="muted small">Kharche, balance, rent ledger, food — Excel/Sheets me khulega</span></span>
+              <span>›</span>
+            </button>
+            <button className="settings-row" onClick={exportBackup}>
+              <span>💾 JSON Backup download<br /><span className="muted small">Poora data ek file me — Drive me rakh sakte ho (Drive backup ka substitute)</span></span>
+              <span>›</span>
+            </button>
+            <label className="settings-row file-row">
+              <span>♻️ JSON Backup import<br /><span className="muted small">Backup file se data wapas lao (current data replace hoga)</span></span>
+              <span>›</span>
+              <input type="file" accept=".json,application/json" hidden
+                onChange={(e) => { importBackup(e.target.files?.[0]); e.target.value = ''; }} />
+            </label>
           </section>
 
           <p className="eyebrow">HELP</p>
@@ -974,7 +1143,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.0.0</p>
+            <p className="muted">Split Expenses · Version 1.2.0</p>
             <p>Roommates, doston aur family ke beech kharcha baantne ka
               simple app — group banao, kharcha add karo, dekho kaun
               kisko kitna dega, aur UPI se settle karo.</p>
@@ -994,11 +1163,12 @@ export default function App() {
             <button className="danger wide" onClick={() => {
               if (window.confirm('Pakka? Is phone ka saara RoomMate data (groups, kharche, settings) delete ho jayega.')) {
                 localStorage.removeItem(STORAGE_KEY);
+                localStorage.removeItem('roommate-cloud');
                 window.location.reload();
               }
             }}>🗑️ Delete data (is phone se)</button>
           </section>
-          <p className="muted small center">RoomMate 1.0.0 · Developer: Rakibul Islam (Rocky)</p>
+          <p className="muted small center">RoomMate 1.2.0 · Developer: Rakibul Islam (Rocky)</p>
         </main>
       )}
 
@@ -1102,10 +1272,11 @@ function Onboarding({ onDone }) {
       </label>
       <button className="primary wide" disabled={!ready} onClick={() => onDone({
         myName: myName.trim(), myUpi: myUpi.trim(), groupName: groupName.trim(), groupType,
-        friendNames: friends.split(',').map((f) => f.trim()).filter(Boolean),
+        friendNames: [...new Map(friends.split(',').map((f) => f.trim()).filter(Boolean)
+        .map((f) => [f.toLowerCase(), f])).values()],
       })}>Group Banao</button>
       <p className="muted small">
-        Data abhi isi phone/browser me save hota hai. Firebase login aur multi-phone sync jald aayega.
+        Data isi phone me save hota hai; Settings me Google sign-in karne par sabke phone par live sync bhi hoga.
       </p>
     </div>
   );
@@ -1133,14 +1304,15 @@ function NewGroup({ onCreate, onCancel }) {
         <button className="ghost" onClick={onCancel}>Cancel</button>
         <button className="primary" disabled={!groupName.trim()} onClick={() => onCreate({
           groupName: groupName.trim(), groupType,
-          friendNames: friends.split(',').map((f) => f.trim()).filter(Boolean),
+          friendNames: [...new Map(friends.split(',').map((f) => f.trim()).filter(Boolean)
+        .map((f) => [f.toLowerCase(), f])).values()],
         })}>Group Banao</button>
       </div>
     </section>
   );
 }
 
-function Members({ group, meId, balances, t, onAdd, onUpi }) {
+function Members({ group, meId, balances, t, onAdd, onUpi, isAdmin, onRemove }) {
   const [name, setName] = useState('');
   return (
     <section className="card">
@@ -1153,14 +1325,22 @@ function Members({ group, meId, balances, t, onAdd, onUpi }) {
             <input className="inline-input" placeholder="UPI ID (optional)" defaultValue={m.upiId}
               onBlur={(e) => onUpi(m.id, e.target.value.trim())} />
           </span>
-          <strong className={(balances[m.id] ?? 0) >= 0 ? 'pos' : 'neg'}>
-            {formatINR(balances[m.id] ?? 0)}
-          </strong>
+          <span>
+            <strong className={(balances[m.id] ?? 0) >= 0 ? 'pos' : 'neg'}>
+              {formatINR(balances[m.id] ?? 0)}
+            </strong>
+            {group.adminId === m.id && <span className="muted small"> 👑 Admin</span>}
+            {isAdmin && m.id !== meId && (
+              <> <button className="ghost small" onClick={() => onRemove(m)}>Remove</button></>
+            )}
+          </span>
         </div>
       ))}
       <div className="row">
         <input id="add-member-input" placeholder={t('addMember')} value={name} onChange={(e) => setName(e.target.value)} />
-        <button className="primary" disabled={!name.trim()} onClick={() => { onAdd(name.trim()); setName(''); }}>
+        <button className="primary"
+          disabled={!name.trim() || group.members.some((m) => m.name.toLowerCase() === name.trim().toLowerCase())}
+          onClick={() => { onAdd(name.trim()); setName(''); }}>
           {t('add')}
         </button>
       </div>
@@ -1182,6 +1362,9 @@ function ExpenseRow({ expense: e, nameOf, t, paidByLabel, onDelete, onComment })
           <button className="ghost small" onClick={() => setOpen((v) => !v)}>
             💬 {comments.length}
           </button>
+          {e.receipt && (
+            <button className="ghost small" onClick={() => setOpen(true)}>🧾 Receipt</button>
+          )}
         </span>
         <span>
           <strong>{formatINR(e.amountPaise)}</strong>{' '}
@@ -1190,6 +1373,11 @@ function ExpenseRow({ expense: e, nameOf, t, paidByLabel, onDelete, onComment })
       </div>
       {open && (
         <div className="comments">
+          {e.receipt && (
+            <a href={e.receipt} target="_blank" rel="noreferrer">
+              <img className="receipt-thumb" src={e.receipt} alt={`Receipt: ${e.desc}`} />
+            </a>
+          )}
           {e.items?.length > 0 && (
             <p className="muted small">
               {e.items.map((it) => `${it.name} ${formatINR(it.amountPaise)}`).join(' · ')}
@@ -1218,7 +1406,7 @@ function Recurring({ group, nameOf, meId, t, updateGroup }) {
   const recurring = group.recurring ?? [];
 
   const add = () => {
-    const amountPaise = toPaise(amount);
+    const amountPaise = toPaiseSafe(amount);
     const dayOfMonth = Math.min(28, Math.max(1, Number(day) || 1));
     const r = {
       id: uid(), desc: desc.trim(), category, payerId, amountPaise, dayOfMonth,
@@ -1271,6 +1459,22 @@ function applyRecurringToGroup(g) {
   return wrapped.groups[0];
 }
 
+// Downscale receipt photo to a small JPEG dataURL (target <= ~120KB).
+async function compressReceipt(file) {
+  const bitmap = await createImageBitmap(file);
+  const maxSide = 900;
+  const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  for (const quality of [0.72, 0.55, 0.4, 0.28]) {
+    const url = canvas.toDataURL('image/jpeg', quality);
+    if (url.length * 0.75 <= 120 * 1024) return url;
+  }
+  return canvas.toDataURL('image/jpeg', 0.2);
+}
+
 function AddExpense({ members, meId, t, onSave, prefill }) {
   const [amount, setAmount] = useState('');
   const [desc, setDesc] = useState(prefill?.desc ?? '');
@@ -1280,27 +1484,37 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
   const [splitType, setSplitType] = useState('equal');
   const [custom, setCustom] = useState({});
   const [items, setItems] = useState([{ id: uid(), name: '', amount: '', memberIds: members.map((m) => m.id) }]);
+  const [receipt, setReceipt] = useState('');
+  const [receiptMsg, setReceiptMsg] = useState('');
+  const attachReceipt = async (file) => {
+    if (!file) return;
+    try {
+      const url = await compressReceipt(file);
+      setReceipt(url);
+      setReceiptMsg(`🧾 Receipt lag gayi (${Math.round(url.length * 0.75 / 1024)} KB)`);
+    } catch { setReceiptMsg('⚠️ Photo nahi lagi — doosri photo try karo.'); }
+  };
 
   const toggle = (id) =>
     setParticipants((p) => (p.includes(id) ? p.filter((x) => x !== id) : [...p, id]));
 
   const itemData = items
     .filter((it) => it.name.trim() && Number(it.amount) > 0)
-    .map((it) => ({ name: it.name.trim(), amountPaise: toPaise(it.amount), memberIds: it.memberIds }));
+    .map((it) => ({ name: it.name.trim(), amountPaise: toPaiseSafe(it.amount), memberIds: it.memberIds }));
   let itemResult = null;
   if (splitType === 'items' && itemData.length) {
     try { itemResult = splitItems(itemData); } catch { itemResult = null; }
   }
   const amountPaise = splitType === 'items'
     ? (itemResult?.totalPaise ?? 0)
-    : (amount ? toPaise(amount) : 0);
+    : (amount ? toPaiseSafe(amount) : 0);
 
   function buildShares() {
     if (splitType === 'treat') return [{ memberId: payerId, sharePaise: amountPaise }];
     if (splitType === 'items') return itemResult.shares;
     if (splitType === 'exact') {
       return splitExact(amountPaise,
-        participants.map((id) => ({ memberId: id, sharePaise: toPaise(custom[id] || 0) })));
+        participants.map((id) => ({ memberId: id, sharePaise: toPaiseSafe(custom[id] || 0) })));
     }
     if (splitType === 'percent') {
       return splitPercent(amountPaise,
@@ -1392,6 +1606,9 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
               onClick={() => setItems((list) => [...list, { id: uid(), name: '', amount: '', memberIds: members.map((m) => m.id) }])}>
               + Item add karo
             </button>
+            {itemData.some((it) => it.memberIds.length === 0) && (
+              <p className="neg">Har item ke liye kam se kam ek member chuno.</p>
+            )}
             {itemResult && (
               <p className="muted">
                 {itemResult.shares.map((s) =>
@@ -1422,6 +1639,12 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
           </>
         )}
 
+        <label>🧾 Receipt photo (optional)
+          <input type="file" accept="image/*"
+            onChange={(e) => { attachReceipt(e.target.files?.[0]); e.target.value = ''; }} />
+        </label>
+        {receipt && <img className="receipt-thumb" src={receipt} alt="Receipt" />}
+        {receiptMsg && <p className="muted small">{receiptMsg}</p>}
         {splitError && amountPaise > 0 && <p className="neg">{splitError}</p>}
         {ready && splitType === 'equal' && (
           <p className="muted">Har ek ka share: {formatINR(Math.round(amountPaise / participants.length))}</p>
@@ -1429,12 +1652,314 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
         <button className="primary wide" disabled={!ready} onClick={() => onSave({
           id: uid(), desc: desc.trim(), category, payerId, amountPaise, splitType, shares,
           items: splitType === 'items' ? itemData : undefined,
+          receipt: receipt || undefined,
           comments: [], createdAt: Date.now(),
         })}>{t('save')}</button>
       </section>
     </main>
   );
 }
+
+function Household({ group, meId, isAdmin, nameOf, updateGroup, onConvertGrocery }) {
+  const h = group.household;
+  const [rentMember, setRentMember] = useState(meId);
+  const [rentPeriod, setRentPeriod] = useState(monthKey());
+  const [rentAmount, setRentAmount] = useState('');
+  const [rentDue, setRentDue] = useState('5');
+  const [rentMsg, setRentMsg] = useState('');
+  const [payInputs, setPayInputs] = useState({});
+  const [foodMember, setFoodMember] = useState(meId);
+  const [foodAmount, setFoodAmount] = useState('');
+  const [foodNote, setFoodNote] = useState('');
+  const [gName, setGName] = useState('');
+  const [gQty, setGQty] = useState('');
+  const [convertInputs, setConvertInputs] = useState({});
+
+  const setHousehold = (patch) =>
+    updateGroup((g) => ({ ...g, household: { ...g.household, ...patch } }));
+  const setFood = (patch) =>
+    updateGroup((g) => ({
+      ...g, household: { ...g.household, food: { ...g.household.food, ...patch } },
+    }));
+
+  const addRent = () => {
+    const amountPaise = toPaiseSafe(rentAmount);
+    if (!isValidPeriod(rentPeriod) || amountPaise <= 0) {
+      setRentMsg('Mahina (YYYY-MM) aur sahi rent amount dalo.');
+      return;
+    }
+    if (h.rent.some((e) => e.memberId === rentMember && e.period === rentPeriod)) {
+      setRentMsg(`${nameOf(rentMember)} ka ${rentPeriod} rent pehle se laga hai — neeche se payment mark karo ya purana delete karke dobara lagao.`);
+      return;
+    }
+    setRentMsg('');
+    setHousehold({
+      rent: [...h.rent, {
+        id: uid(), memberId: rentMember, period: rentPeriod, amountPaise,
+        paidPaise: 0, dueDay: Math.min(28, Math.max(1, Number(rentDue) || 5)),
+        createdAt: Date.now(),
+      }],
+    });
+    setRentAmount('');
+  };
+
+  const payRent = (entry, full) => {
+    const amount = full ? rentPending(entry) : toPaiseSafe(payInputs[entry.id]);
+    if (amount <= 0) return;
+    setHousehold({
+      rent: h.rent.map((e) => (e.id === entry.id ? applyRentPayment(e, amount) : e)),
+    });
+    setPayInputs((p) => ({ ...p, [entry.id]: '' }));
+  };
+
+  const summary = rentSummary(h.rent);
+  const food = h.food;
+  const foodRows = foodSummary(food, group.members.map((m) => m.id));
+
+  const addContribution = () => {
+    const amountPaise = toPaiseSafe(foodAmount);
+    if (amountPaise <= 0) return;
+    setFood({
+      contributions: [...food.contributions, {
+        id: uid(), memberId: foodMember, amountPaise,
+        period: food.period || monthKey(), note: foodNote.trim(), createdAt: Date.now(),
+      }],
+    });
+    setFoodAmount(''); setFoodNote('');
+  };
+
+  const addGrocery = () => {
+    if (!gName.trim()) return;
+    setHousehold({
+      grocery: [...h.grocery, {
+        id: uid(), name: gName.trim(), qty: gQty.trim(), addedBy: meId,
+        done: false, boughtBy: null, expenseAdded: false, createdAt: Date.now(),
+      }],
+    });
+    setGName(''); setGQty('');
+  };
+
+  return (
+    <main>
+      <section className="card">
+        <h3>🏠 Rent Ledger</h3>
+        {h.rent.length === 0 && <p className="muted">Har member ka mahine ka rent lagao — kaun kitna diya, kitna baki, sab yahan dikhega.</p>}
+        {[...h.rent].sort((a, b) => b.period.localeCompare(a.period)).map((e) => {
+          const pending = rentPending(e);
+          const status = rentStatus(e);
+          return (
+            <div className="household-block" key={e.id}>
+              <div className="row">
+                <span>
+                  <strong>{nameOf(e.memberId)}</strong> · {e.period}
+                  <span className="muted small"> · due {e.dueDay} tareekh</span>
+                  <br />
+                  <span className={status === 'paid' ? 'pos small' : 'neg small'}>
+                    {status === 'paid' ? '✅ Paid' : status === 'partial'
+                      ? `🟡 Partial — ${formatINR(pending)} baki` : `🔴 Pending — ${formatINR(pending)} baki`}
+                  </span>
+                </span>
+                <span>
+                  <strong>{formatINR(e.amountPaise)}</strong>
+                  {(isAdmin || e.memberId === meId) && (
+                    <> <button className="ghost small" aria-label="Delete rent entry"
+                      onClick={() => setHousehold({ rent: h.rent.filter((x) => x.id !== e.id) })}>✕</button></>
+                  )}
+                </span>
+              </div>
+              {pending > 0 && (
+                <div className="row">
+                  <input placeholder="Partial ₹" inputMode="decimal" value={payInputs[e.id] ?? ''}
+                    onChange={(ev) => setPayInputs((p) => ({ ...p, [e.id]: ev.target.value.replace(/[^0-9.]/g, '') }))} />
+                  <button className="ghost" disabled={!(toPaiseSafe(payInputs[e.id]) > 0)}
+                    onClick={() => payRent(e, false)}>Payment mark</button>
+                  <button className="primary" onClick={() => payRent(e, true)}>Poora paid ✓</button>
+                  {e.memberId !== meId && (
+                    <a className="ghost button-link" target="_blank" rel="noreferrer"
+                      href={whatsappReminderUrl({
+                        name: nameOf(e.memberId), amountText: formatINR(pending),
+                        what: `rent (${e.period})`, groupName: group.name,
+                      })}>💬 Reminder</a>
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {Object.keys(summary).length > 0 && (
+          <>
+            <h4>Pending summary</h4>
+            {group.members.filter((m) => summary[m.id]).map((m) => (
+              <div className="row" key={m.id}>
+                <span>{m.name}</span>
+                <span className="muted small">
+                  diya {formatINR(summary[m.id].paid)} / {formatINR(summary[m.id].assigned)}
+                </span>
+                <strong className={summary[m.id].pending ? 'neg' : 'pos'}>
+                  {summary[m.id].pending ? `${formatINR(summary[m.id].pending)} baki` : '✅ saaf'}
+                </strong>
+              </div>
+            ))}
+          </>
+        )}
+        <div className="row">
+          <select value={rentMember} onChange={(e) => setRentMember(e.target.value)}>
+            {group.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+          </select>
+          <input type="month" value={rentPeriod} onChange={(e) => setRentPeriod(e.target.value)} />
+        </div>
+        <div className="row">
+          <input placeholder="Rent ₹" inputMode="decimal" value={rentAmount}
+            onChange={(e) => setRentAmount(e.target.value.replace(/[^0-9.]/g, ''))} />
+          <input placeholder="Due tareekh" inputMode="numeric" value={rentDue}
+            onChange={(e) => setRentDue(e.target.value.replace(/[^0-9]/g, ''))} />
+        </div>
+        {rentMsg && <p className="neg">{rentMsg}</p>}
+        <button className="primary wide" disabled={!(toPaiseSafe(rentAmount) > 0)} onClick={addRent}>
+          Rent Lagao
+        </button>
+      </section>
+
+      <section className="card">
+        <h3>🍲 Food Contribution</h3>
+        <div className="segmented">
+          {[['fixed', 'Fixed Daily ₹'], ['ondemand', 'On-Demand']].map(([mode, label]) => (
+            <button key={mode} className={food.mode === mode ? 'active' : ''}
+              onClick={() => setFood({ mode, period: food.period || monthKey() })}>{label}</button>
+          ))}
+        </div>
+        {food.mode === 'fixed' && (
+          <>
+            <div className="row">
+              <label>Roz ka ₹ / member
+                <input inputMode="decimal" placeholder="100"
+                  defaultValue={food.dailyPaise ? food.dailyPaise / 100 : ''}
+                  onBlur={(e) => setFood({ dailyPaise: toPaiseSafe(e.target.value) })} />
+              </label>
+              <label>Mahina
+                <input type="month" value={food.period || monthKey()}
+                  onChange={(e) => setFood({ period: e.target.value })} />
+              </label>
+            </div>
+            {group.members.map((m) => {
+              const row = foodRows[m.id];
+              return (
+                <div className="row" key={m.id}>
+                  <span>{m.name}
+                    <br /><span className="muted small">
+                      hona chahiye {formatINR(row.expected)} · diya {formatINR(row.paid)}
+                    </span>
+                  </span>
+                  <label className="days-label">din
+                    <input className="inline-input narrow" inputMode="numeric"
+                      defaultValue={row.days || ''}
+                      onBlur={(e) => setFood({
+                        days: { ...food.days, [m.id]: Math.max(0, Math.min(31, Number(e.target.value) || 0)) },
+                      })} />
+                  </label>
+                  <strong className={row.balance >= 0 ? 'pos' : 'neg'}>
+                    {row.balance >= 0 ? `+${formatINR(row.balance)}` : `${formatINR(-row.balance)} baki`}
+                  </strong>
+                  {row.balance < 0 && m.id !== meId && (
+                    <a className="ghost small button-link" target="_blank" rel="noreferrer"
+                      href={whatsappReminderUrl({
+                        name: m.name, amountText: formatINR(-row.balance),
+                        what: `food contribution (${food.period || monthKey()})`, groupName: group.name,
+                      })}>💬</a>
+                  )}
+                </div>
+              );
+            })}
+          </>
+        )}
+        {food.mode === 'ondemand' && group.members.map((m) => (
+          <div className="row" key={m.id}>
+            <span>{m.name}</span>
+            <strong className="pos">diya {formatINR(foodRows[m.id].paid)}</strong>
+          </div>
+        ))}
+        <h4>Contribution add karo</h4>
+        <div className="row">
+          <select value={foodMember} onChange={(e) => setFoodMember(e.target.value)}>
+            {group.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+          </select>
+          <input placeholder="₹ amount" inputMode="decimal" value={foodAmount}
+            onChange={(e) => setFoodAmount(e.target.value.replace(/[^0-9.]/g, ''))} />
+        </div>
+        <input placeholder="Note (optional) — sabzi, doodh…" value={foodNote}
+          onChange={(e) => setFoodNote(e.target.value)} />
+        <button className="primary wide" disabled={!(toPaiseSafe(foodAmount) > 0)} onClick={addContribution}>
+          Contribution Add Karo
+        </button>
+        {food.contributions.length > 0 && (
+          <>
+            <h4>History</h4>
+            {[...food.contributions].reverse().slice(0, 15).map((c) => (
+              <div className="row" key={c.id}>
+                <span>{nameOf(c.memberId)} <span className="muted small">
+                  · {new Date(c.createdAt).toLocaleDateString('en-IN')}{c.note ? ` · ${c.note}` : ''}</span></span>
+                <span><strong>{formatINR(c.amountPaise)}</strong>{' '}
+                  <button className="ghost small" aria-label="Delete contribution"
+                    onClick={() => setFood({ contributions: food.contributions.filter((x) => x.id !== c.id) })}>✕</button>
+                </span>
+              </div>
+            ))}
+          </>
+        )}
+      </section>
+
+      <section className="card">
+        <h3>🛒 Grocery List</h3>
+        {h.grocery.length === 0 && <p className="muted">Kya lana hai, yahan likho — jo le aaye, tick kar do.</p>}
+        {h.grocery.map((item) => (
+          <div className="household-block" key={item.id}>
+            <div className="row">
+              <label className="grocery-check">
+                <input type="checkbox" checked={item.done}
+                  onChange={(e) => setHousehold({
+                    grocery: h.grocery.map((x) => (x.id === item.id
+                      ? { ...x, done: e.target.checked, boughtBy: e.target.checked ? meId : null } : x)),
+                  })} />
+                <span className={item.done ? 'done-text' : ''}>
+                  {item.name}{item.qty ? ` · ${item.qty}` : ''}
+                  <br /><span className="muted small">
+                    {nameOf(item.addedBy)} ne likha{item.done && item.boughtBy ? ` · ${nameOf(item.boughtBy)} le aaya` : ''}
+                    {item.expenseAdded ? ' · kharcha add ho gaya ✅' : ''}
+                  </span>
+                </span>
+              </label>
+              <button className="ghost small" aria-label="Delete grocery item"
+                onClick={() => setHousehold({ grocery: h.grocery.filter((x) => x.id !== item.id) })}>✕</button>
+            </div>
+            {item.done && !item.expenseAdded && (
+              <div className="row">
+                <input placeholder="Kitne ka aaya ₹" inputMode="decimal" value={convertInputs[item.id] ?? ''}
+                  onChange={(e) => setConvertInputs((p) => ({ ...p, [item.id]: e.target.value.replace(/[^0-9.]/g, '') }))} />
+                <button className="ghost" disabled={!(toPaiseSafe(convertInputs[item.id]) > 0)}
+                  onClick={() => onConvertGrocery(item, toPaiseSafe(convertInputs[item.id]))}>
+                  Kharcha banao (sab me baanto)
+                </button>
+              </div>
+            )}
+          </div>
+        ))}
+        <div className="row">
+          <input placeholder="Item — Atta, doodh, sabzi…" value={gName} onChange={(e) => setGName(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') addGrocery(); }} />
+          <input placeholder="Qty — 5 kg" value={gQty} onChange={(e) => setGQty(e.target.value)} />
+          <button className="primary" disabled={!gName.trim()} onClick={addGrocery}>Add</button>
+        </div>
+        {h.grocery.some((x) => x.done) && (
+          <button className="ghost wide"
+            onClick={() => setHousehold({ grocery: h.grocery.filter((x) => !x.done) })}>
+            Tick kiye hue saaf karo
+          </button>
+        )}
+      </section>
+    </main>
+  );
+}
+
 
 function Trip({ group, meId, nameOf, t, allSettled, onChat }) {
   const [text, setText] = useState('');
@@ -1522,15 +2047,28 @@ function Activity({ groups, meId, t }) {
     const nameOf = (id) => group.members.find((m) => m.id === id)?.name ?? '—';
     for (const e of group.expenses) {
       events.push({ id: `e-${group.id}-${e.id}`, at: e.createdAt, icon: e.recurring ? '🔁' : '🧾',
-        text: `${nameOf(e.payerId)} ne "${e.desc}" ke ${formatINR(e.amountPaise)} diye`, groupName: group.name });
+        text: `${escHtml(nameOf(e.payerId))} ne "${escHtml(e.desc)}" ke ${formatINR(e.amountPaise)} diye`, groupName: group.name });
       for (const c of e.comments ?? []) {
         events.push({ id: `c-${group.id}-${c.id}`, at: c.createdAt, icon: '💬',
-          text: `${nameOf(c.authorId)} ne "${e.desc}" par comment kiya: ${c.text}`, groupName: group.name });
+          text: `${nameOf(c.authorId)} ne "${escHtml(e.desc)}" par comment kiya: ${c.text}`, groupName: group.name });
       }
     }
     for (const st of group.settlements) {
       events.push({ id: `s-${group.id}-${st.id}`, at: st.createdAt, icon: '✅',
         text: `${nameOf(st.fromId)} ne ${nameOf(st.toId)} ko ${formatINR(st.amountPaise)} settle kiye`, groupName: group.name });
+    }
+    const hh = group.household ?? {};
+    for (const r of hh.rent ?? []) {
+      events.push({ id: `r-${group.id}-${r.id}`, at: r.createdAt ?? 0, icon: '🏠',
+        text: `${nameOf(r.memberId)} ka ${r.period} rent ${formatINR(r.amountPaise)} laga`, groupName: group.name });
+    }
+    for (const c of hh.food?.contributions ?? []) {
+      events.push({ id: `f-${group.id}-${c.id}`, at: c.createdAt, icon: '🍲',
+        text: `${nameOf(c.memberId)} ne food me ${formatINR(c.amountPaise)} diye`, groupName: group.name });
+    }
+    for (const item of hh.grocery ?? []) {
+      events.push({ id: `g-${group.id}-${item.id}`, at: item.createdAt ?? 0, icon: '🛒',
+        text: `${nameOf(item.addedBy)} ne grocery list me "${item.name}" likha`, groupName: group.name });
     }
     for (const msg of group.chat ?? []) {
       events.push({ id: `m-${group.id}-${msg.id}`, at: msg.createdAt, icon: '💬',
@@ -1582,9 +2120,10 @@ function QrImage({ value, size = 200, label }) {
 
 function SettleRow({ payment, fromName, toName, toUpi, onUpiSave, onDone }) {
   const [upi, setUpi] = useState(toUpi);
+  useEffect(() => { setUpi(toUpi); }, [toUpi]);
   const [partial, setPartial] = useState('');
   const [showQr, setShowQr] = useState(false);
-  const payAmount = partial ? Math.min(toPaise(partial), payment.amountPaise) : payment.amountPaise;
+  const payAmount = partial ? Math.min(toPaiseSafe(partial), payment.amountPaise) : payment.amountPaise;
   return (
     <div className="settle-row">
       <div className="row">
@@ -1602,7 +2141,7 @@ function SettleRow({ payment, fromName, toName, toUpi, onUpiSave, onDone }) {
           href={upi.trim() ? upiLink({ upiId: upi.trim(), name: toName, amountPaise: payAmount }) : undefined}>
           UPI se {formatINR(payAmount)} bhejo
         </a>
-        <button className="ghost" onClick={() => onDone(payAmount)}>Paid mark karo</button>
+        <button className="ghost" disabled={payAmount <= 0} onClick={() => onDone(payAmount)}>Paid mark karo</button>
       </div>
       {upi.trim() && (
         <div className="row">

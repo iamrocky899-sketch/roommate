@@ -324,3 +324,14 @@ button { font-family: inherit; cursor: pointer; }
 .tabbar .tab-icon { font-size: 21px; }
 .tabbar button.active { color: var(--accent-text); font-weight: 700; }
 .tab-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent-2); }
+
+/* Ghar (household) */
+.household-block { border-bottom: 1px solid var(--border); padding: 6px 0; }
+.household-block .row { border-bottom: none; }
+.household-block label { margin: 0; flex: 1; }
+.days-label { display: flex; align-items: center; gap: 6px; margin: 0; }
+.grocery-check { display: flex; align-items: center; gap: 12px; margin: 0; color: var(--text); font-size: 16px; cursor: pointer; }
+.grocery-check input { width: 22px; height: 22px; margin: 0; flex: none; }
+.done-text { text-decoration: line-through; color: var(--muted); }
+.receipt-thumb { max-width: 220px; width: 100%; border-radius: 14px; border: 1px solid var(--border); margin: 8px 0; display: block; }
+h4 { margin: 18px 0 6px; }
