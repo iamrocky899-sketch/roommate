@@ -5,6 +5,11 @@
 // Firestore model:
 //   groups/{groupId}      whole group object + memberUids[] + inviteCode
 //                         + updatedAt (ms) + updatedBy (uid)
+//                         (expenses carry hasReceipt flag, never the photo)
+//   groups/{groupId}/receipts/{expenseId}
+//                         { dataUrl, uploadedBy, updatedAt } — shared receipt
+//                         photo (~90KB compressed), visible to all members,
+//                         no paid Firebase Storage needed
 //   inviteCodes/{code}    { groupId } — join lookup
 import { initializeApp } from 'firebase/app';
 import {
@@ -13,10 +18,11 @@ import {
 } from 'firebase/auth';
 import {
   initializeFirestore, getFirestore, persistentLocalCache,
-  doc, setDoc, getDoc, updateDoc, deleteDoc, arrayUnion,
+  doc, setDoc, getDoc, getDocs, updateDoc, deleteDoc, arrayUnion,
   collection, query, where, onSnapshot,
 } from 'firebase/firestore';
 import { firebaseConfig } from './firebaseConfig.js';
+import { expenseForCloud, receiptTooLarge } from './receipts.js';
 
 let app = null;
 let auth = null;
@@ -69,11 +75,12 @@ export async function signOutCloud() {
 function groupDoc(group, uid) {
   const { memberUids, ...rest } = group;
   // Access follows current members: a removed member's uid drops out.
-  // Receipt photos stay local (Firestore 1MB doc limit).
+  // Receipt photos live in the receipts subcollection; the group doc only
+  // carries hasReceipt so it stays far under the 1MB doc limit.
   const memberUidList = (group.members ?? []).map((m) => m.uid).filter(Boolean);
   return {
     ...rest,
-    expenses: (group.expenses ?? []).map(({ receipt, ...e }) => e),
+    expenses: (group.expenses ?? []).map(expenseForCloud),
     inviteCode: group.code,
     memberUids: [...new Set([...memberUidList, uid])],
     updatedAt: group.updatedAt ?? Date.now(),
@@ -83,6 +90,11 @@ function groupDoc(group, uid) {
 
 export async function deleteCloudGroup(group) {
   ensure();
+  // Receipts subcollection first (Firestore does not cascade deletes).
+  try {
+    const snap = await getDocs(collection(db, 'groups', group.id, 'receipts'));
+    await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
+  } catch { /* receipts may not exist / rules not published yet */ }
   await deleteDoc(doc(db, 'groups', group.id));
   if (group.code) {
     try { await deleteDoc(doc(db, 'inviteCodes', group.code)); } catch { /* already gone */ }
@@ -101,8 +113,49 @@ export async function uploadGroup(group, uid) {
 
 export async function uploadAll(groups, uid) {
   const out = [];
-  for (const g of groups) out.push(await uploadGroup(g, uid));
-  return out;
+  const receiptErrors = [];
+  for (const g of groups) {
+    out.push(await uploadGroup(g, uid));
+    for (const e of g.expenses ?? []) {
+      if (!e.receipt) continue;
+      try { await uploadReceipt(g.id, e, uid); }
+      catch (err) { receiptErrors.push({ groupId: g.id, expenseId: e.id, err }); }
+    }
+  }
+  return { groups: out, receiptErrors };
+}
+
+// --- Shared receipt photos -------------------------------------------------
+// One doc per expense receipt. Throws a Hinglish message when too large.
+export async function uploadReceipt(groupId, expense, uid) {
+  ensure();
+  if (!expense?.receipt) return;
+  if (receiptTooLarge(expense.receipt)) {
+    throw new Error('Receipt photo bahut badi hai — chhoti photo lagao, tab sabko dikhegi.');
+  }
+  await setDoc(doc(db, 'groups', groupId, 'receipts', expense.id), {
+    dataUrl: expense.receipt,
+    uploadedBy: uid,
+    updatedAt: Date.now(),
+  });
+}
+
+export async function deleteReceipt(groupId, expenseId) {
+  ensure();
+  await deleteDoc(doc(db, 'groups', groupId, 'receipts', expenseId));
+}
+
+// Live listener for one group's receipts: cb({expenseId: dataUrl}).
+export function watchReceipts(groupId, cb, onError) {
+  ensure();
+  return onSnapshot(collection(db, 'groups', groupId, 'receipts'), (snap) => {
+    const byExpense = {};
+    for (const d of snap.docs) {
+      const { dataUrl } = d.data();
+      if (typeof dataUrl === 'string' && dataUrl) byExpense[d.id] = dataUrl;
+    }
+    cb(byExpense);
+  }, (err) => onError?.(err));
 }
 
 // Live listener: every group this uid belongs to.
@@ -125,11 +178,12 @@ export function mergeGroups(local, remote) {
       // Preserve local-only receipt photos the cloud copy doesn't carry.
       const receipts = new Map((l?.expenses ?? [])
         .filter((e) => e.receipt).map((e) => [e.id, e.receipt]));
-      byId.set(r.id, receipts.size ? {
+      byId.set(r.id, {
         ...r,
-        expenses: (r.expenses ?? []).map((e) =>
-          (receipts.has(e.id) ? { ...e, receipt: receipts.get(e.id) } : e)),
-      } : r);
+        expenses: (r.expenses ?? []).map((e) => (receipts.has(e.id)
+          ? { ...e, receipt: receipts.get(e.id), hasReceipt: true }
+          : { ...e, hasReceipt: Boolean(e.hasReceipt) })),
+      });
     }
   }
   return [...byId.values()];

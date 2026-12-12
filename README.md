@@ -20,7 +20,7 @@ dekho kaun kisko kitna dega, aur UPI se settle karo. No ads, no limits.
 - **Ghar 🏠 module** (purane RoomMate MD se): rent ledger (mahine-wise,
   partial/paid, pending summary), food contribution (fixed-daily ₹/din
   ya on-demand), grocery list (tick karke kharcha banao), receipt photo
-  attach, WhatsApp payment reminders, Home par Pending Dues card
+  attach (group ke sab members ko dikhti hai), WhatsApp payment reminders, Home par Pending Dues card
 - Admin role: group banane wala admin — member remove / group delete
 - Excel (.xls) export + JSON backup export/import (Drive me rakh sakte ho)
 - Lightweight, dark/light/system theme
@@ -122,3 +122,15 @@ banao). Kharche me receipt photo attach hoti hai (compress karke,
 delete kar sakta hai. Excel (.xls) export aur JSON backup
 export/import Settings me hai. Deep QA: 23 unit tests (money fuzz
 500 random groups sahit) — `npm test`.
+
+## 🧾 Shared receipt photos (v1.3.0)
+
+Koi bhi member receipt photo lagaye to **group ke sab members ko dikhti
+hai**. Photo compress hokar (~90KB) Firestore ke
+`groups/{groupId}/receipts/{expenseId}` doc me jaati hai — paid Firebase
+Storage/Blaze ki zaroorat nahi, sab **₹0** hai. Free Spark Firestore me
+1 GiB storage milta hai; ~90KB/photo par lagbhag **10,000 receipts** aa
+jayengi. Bina sign-in ke photo phone me rehti hai aur sign-in hote hi
+apne aap upload ho jati hai. Kharcha delete karne par receipt bhi cloud
+se delete ho jati hai. Dhyan do: iske liye `firestore.rules` ka naya
+version Firebase Console me dobara **Publish** karna hoga.

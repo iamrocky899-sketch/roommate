@@ -12,11 +12,26 @@ import {
 import { LANGS, makeT } from './lib/i18n.js';
 import { APP_ICON } from './lib/icon.js';
 import QRCode from 'qrcode';
+import {
+  mergeReceiptsIntoGroup, pendingReceipts, dataUrlBytes, RECEIPT_TARGET_BYTES,
+} from './lib/receipts.js';
 // Firebase loads lazily (only after sign-in) so the local app stays light.
 let cloudPromise = null;
 const loadCloud = () => (cloudPromise ??= import('./lib/cloud.js'));
 
 const STORAGE_KEY = 'roommate-v1';
+const DELETED_RECEIPTS_KEY = 'roommate-deleted-receipts';
+const readDeletedReceipts = () => {
+  try { return JSON.parse(localStorage.getItem(DELETED_RECEIPTS_KEY)) ?? []; }
+  catch { return []; }
+};
+const queueDeletedReceipt = (groupId, expenseId) => {
+  try {
+    const q = readDeletedReceipts();
+    q.push({ groupId, expenseId });
+    localStorage.setItem(DELETED_RECEIPTS_KEY, JSON.stringify(q));
+  } catch { /* storage full — orphan receipt doc is harmless */ }
+};
 const CATEGORIES = ['Khana', 'Grocery', 'Rent', 'Bijli', 'Travel', 'Other'];
 const GROUP_TYPES = ['Flat / Roommates', 'Trip', 'Couple', 'Family', 'Office', 'Other'];
 
@@ -154,6 +169,7 @@ export default function App() {
   const stateRef = useRef(state);
   stateRef.current = state;
   const syncedRef = useRef(new Map()); // groupId -> JSON last synced
+  const receiptSyncedRef = useRef(new Map()); // groupId/expenseId -> dataUrl uploaded
 
   const cloudRef = useRef(null);
   // Firebase Auth state — only load Firebase if user signed in before.
@@ -203,8 +219,26 @@ export default function App() {
         }
         const cloud = cloudRef.current ?? await loadCloud();
         cloudRef.current = cloud;
-        const uploaded = await cloud.uploadAll(stateRef.current.groups, cloudUser.uid);
+        const { groups: uploaded, receiptErrors } =
+          await cloud.uploadAll(stateRef.current.groups, cloudUser.uid);
         uploaded.forEach((g) => syncedRef.current.set(g.id, JSON.stringify(g)));
+        // Pending local receipts went up with uploadAll; remember them so the
+        // receipt effect does not re-upload, and clear queued deletions.
+        const failed = new Set(receiptErrors.map((r) => `${r.groupId}/${r.expenseId}`));
+        for (const g of stateRef.current.groups) {
+          for (const e of g.expenses ?? []) {
+            if (e.receipt && !failed.has(`${g.id}/${e.id}`)) {
+              receiptSyncedRef.current.set(`${g.id}/${e.id}`, e.receipt);
+            }
+          }
+        }
+        if (receiptErrors.length) {
+          setSyncMsg('⚠️ Kuch receipt photos upload nahi hui — photo badi ho sakti hai ya rules publish nahi hue.');
+        }
+        for (const d of readDeletedReceipts()) {
+          try { await cloud.deleteReceipt(d.groupId, d.expenseId); } catch { /* already gone */ }
+        }
+        try { localStorage.removeItem(DELETED_RECEIPTS_KEY); } catch { /* ignore */ }
         if (cancelled) return;
         unwatch = cloud.watchGroups(cloudUser.uid, (remote) => {
           remote.forEach((g) => syncedRef.current.set(g.id, JSON.stringify(g)));
@@ -239,6 +273,35 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [state.groups, cloudUser]);
 
+  // Shared receipts: upload any local receipt not yet in the cloud
+  // (new expense, or pending from logged-out time). Group doc goes first
+  // so Firestore rules can see our membership.
+  useEffect(() => {
+    if (!cloudUser) return undefined;
+    const pending = pendingReceipts(state.groups, receiptSyncedRef.current);
+    if (!pending.length) return undefined;
+    let dead = false;
+    (async () => {
+      const cloud = cloudRef.current ?? await loadCloud().catch(() => null);
+      if (!cloud || dead) return;
+      cloudRef.current = cloud;
+      for (const { group, expense, key } of pending) {
+        try {
+          await cloud.uploadGroup(group, cloudUser.uid);
+          await cloud.uploadReceipt(group.id, expense, cloudUser.uid);
+          receiptSyncedRef.current.set(key, expense.receipt);
+        } catch (err) {
+          if (!dead) {
+            setSyncMsg(err?.message?.includes('badi')
+              ? `⚠️ ${err.message}`
+              : '⚠️ Receipt photo sabko bhejna nahi ho paya — internet ya Firestore rules check karo, dobara try hoga.');
+          }
+        }
+      }
+    })();
+    return () => { dead = true; };
+  }, [state.groups, cloudUser]);
+
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
@@ -246,7 +309,8 @@ export default function App() {
     } catch {
       try {
         const slim = { ...state, groups: state.groups.map((g) => ({
-          ...g, expenses: g.expenses.map(({ receipt, ...e }) => e),
+          ...g, expenses: g.expenses.map(({ receipt, ...e }) =>
+            ({ ...e, hasReceipt: Boolean(receipt || e.hasReceipt) })),
         })) };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(slim));
         setStorageError('⚠️ Phone storage full hai — receipt photos save nahi ho payi, baki data save hai.');
@@ -280,6 +344,35 @@ export default function App() {
   const setSettings = (patch) =>
     setState((s) => ({ ...s, settings: { ...s.settings, ...patch } }));
   const playSound = () => { if (settings.sound) beep(); };
+
+  // Shared receipts: listen to the open group's receipts subcollection and
+  // merge photos into local expenses (cached in localStorage via state).
+  const activeGroupId = group?.id;
+  useEffect(() => {
+    if (!cloudUser || !activeGroupId) return undefined;
+    let unwatch = null; let dead = false;
+    loadCloud().then((cloud) => {
+      if (dead) return;
+      cloudRef.current = cloud;
+      unwatch = cloud.watchReceipts(activeGroupId, (byExpense) => {
+        // Mark as synced so the upload effect does not echo them back.
+        for (const [expenseId, dataUrl] of Object.entries(byExpense)) {
+          receiptSyncedRef.current.set(`${activeGroupId}/${expenseId}`, dataUrl);
+        }
+        setState((st) => {
+          let changed = false;
+          const groups = st.groups.map((g) => {
+            if (g.id !== activeGroupId) return g;
+            const merged = mergeReceiptsIntoGroup(g, byExpense);
+            if (merged !== g) changed = true;
+            return merged;
+          });
+          return changed ? { ...st, groups } : st;
+        });
+      }, () => setSyncMsg('⚠️ Receipt photos load nahi hui — Firestore rules publish hue hain ya nahi, check karo.'));
+    }).catch(() => {});
+    return () => { dead = true; unwatch?.(); };
+  }, [cloudUser, activeGroupId]);
 
   const balances = useMemo(() => (group ? groupBalances(group) : {}), [group]);
   const payments = useMemo(() => simplifyDebts(balances), [balances]);
@@ -541,7 +634,19 @@ export default function App() {
 
   const expenseRowProps = (e) => ({
     expense: e, nameOf, meId: state.me.id, t, paidByLabel: t('paidBy'),
-    onDelete: () => updateGroup((g) => ({ ...g, expenses: g.expenses.filter((x) => x.id !== e.id) })),
+    onDelete: () => {
+      updateGroup((g) => ({ ...g, expenses: g.expenses.filter((x) => x.id !== e.id) }));
+      receiptSyncedRef.current.delete(`${group.id}/${e.id}`);
+      if (e.receipt || e.hasReceipt) {
+        if (cloudUser) {
+          loadCloud().then((cloud) => cloud.deleteReceipt(group.id, e.id)).catch(() => {
+            queueDeletedReceipt(group.id, e.id);
+          });
+        } else {
+          queueDeletedReceipt(group.id, e.id);
+        }
+      }
+    },
     onComment: (text) => updateGroup((g) => ({
       ...g,
       expenses: g.expenses.map((x) => x.id === e.id
@@ -1143,7 +1248,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.2.0</p>
+            <p className="muted">Split Expenses · Version 1.3.0</p>
             <p>Roommates, doston aur family ke beech kharcha baantne ka
               simple app — group banao, kharcha add karo, dekho kaun
               kisko kitna dega, aur UPI se settle karo.</p>
@@ -1168,7 +1273,7 @@ export default function App() {
               }
             }}>🗑️ Delete data (is phone se)</button>
           </section>
-          <p className="muted small center">RoomMate 1.2.0 · Developer: Rakibul Islam (Rocky)</p>
+          <p className="muted small center">RoomMate 1.3.0 · Developer: Rakibul Islam (Rocky)</p>
         </main>
       )}
 
@@ -1362,7 +1467,7 @@ function ExpenseRow({ expense: e, nameOf, t, paidByLabel, onDelete, onComment })
           <button className="ghost small" onClick={() => setOpen((v) => !v)}>
             💬 {comments.length}
           </button>
-          {e.receipt && (
+          {(e.receipt || e.hasReceipt) && (
             <button className="ghost small" onClick={() => setOpen(true)}>🧾 Receipt</button>
           )}
         </span>
@@ -1373,10 +1478,12 @@ function ExpenseRow({ expense: e, nameOf, t, paidByLabel, onDelete, onComment })
       </div>
       {open && (
         <div className="comments">
-          {e.receipt && (
+          {e.receipt ? (
             <a href={e.receipt} target="_blank" rel="noreferrer">
               <img className="receipt-thumb" src={e.receipt} alt={`Receipt: ${e.desc}`} />
             </a>
+          ) : e.hasReceipt && (
+            <p className="muted small">🧾 Receipt photo load ho rahi hai — sign in aur internet on rakho, group ke sab members ko dikhegi.</p>
           )}
           {e.items?.length > 0 && (
             <p className="muted small">
@@ -1459,20 +1566,26 @@ function applyRecurringToGroup(g) {
   return wrapped.groups[0];
 }
 
-// Downscale receipt photo to a small JPEG dataURL (target <= ~120KB).
+// Downscale receipt photo to a small JPEG dataURL (target <= ~90KB) so it
+// fits a Firestore doc and the free 1GiB quota holds ~10k receipts.
 async function compressReceipt(file) {
   const bitmap = await createImageBitmap(file);
-  const maxSide = 900;
-  const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
-  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
-  canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  for (const quality of [0.72, 0.55, 0.4, 0.28]) {
-    const url = canvas.toDataURL('image/jpeg', quality);
-    if (url.length * 0.75 <= 120 * 1024) return url;
+  let maxSide = 900;
+  let best = '';
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    for (const quality of [0.72, 0.55, 0.4, 0.28, 0.2]) {
+      const url = canvas.toDataURL('image/jpeg', quality);
+      best = url;
+      if (dataUrlBytes(url) <= RECEIPT_TARGET_BYTES) return url;
+    }
+    maxSide = Math.round(maxSide * 0.7);
   }
-  return canvas.toDataURL('image/jpeg', 0.2);
+  return best;
 }
 
 function AddExpense({ members, meId, t, onSave, prefill }) {
@@ -1491,7 +1604,7 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
     try {
       const url = await compressReceipt(file);
       setReceipt(url);
-      setReceiptMsg(`🧾 Receipt lag gayi (${Math.round(url.length * 0.75 / 1024)} KB)`);
+      setReceiptMsg(`🧾 Receipt lag gayi (${Math.round(dataUrlBytes(url) / 1024)} KB) — sign in par group ke sab members ko dikhegi.`);
     } catch { setReceiptMsg('⚠️ Photo nahi lagi — doosri photo try karo.'); }
   };
 
@@ -1653,6 +1766,7 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
           id: uid(), desc: desc.trim(), category, payerId, amountPaise, splitType, shares,
           items: splitType === 'items' ? itemData : undefined,
           receipt: receipt || undefined,
+          hasReceipt: Boolean(receipt),
           comments: [], createdAt: Date.now(),
         })}>{t('save')}</button>
       </section>
