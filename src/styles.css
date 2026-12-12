@@ -335,3 +335,14 @@ button { font-family: inherit; cursor: pointer; }
 .done-text { text-decoration: line-through; color: var(--muted); }
 .receipt-thumb { max-width: 220px; width: 100%; border-radius: 14px; border: 1px solid var(--border); margin: 8px 0; display: block; }
 h4 { margin: 18px 0 6px; }
+
+/* Terms & Conditions modal */
+.modal.terms-modal {
+  max-width: 640px; max-height: 88vh;
+  display: flex; flex-direction: column;
+}
+.terms-scroll { overflow-y: auto; padding-right: 4px; margin-bottom: 12px; }
+.terms-scroll h4 { margin: 18px 0 6px; }
+.terms-scroll p { margin: 6px 0; line-height: 1.55; }
+.terms-list { margin: 6px 0; padding-left: 20px; line-height: 1.55; }
+.terms-list li { margin: 6px 0; }

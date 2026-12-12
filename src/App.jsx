@@ -11,6 +11,7 @@ import {
   isGroupCreator, membersBlockingDelete,
 } from './lib/household.js';
 import { LANGS, makeT } from './lib/i18n.js';
+import { TERMS_META, TERMS_SUMMARY_HINGLISH, TERMS_SECTIONS } from './lib/terms.js';
 import { APP_ICON } from './lib/icon.js';
 import QRCode from 'qrcode';
 import {
@@ -1280,7 +1281,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use</span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.3.1</span></span><span>›</span>
             </button>
           </section>
 
@@ -1409,26 +1410,24 @@ export default function App() {
 
       {helpModal && (
         <div className="modal-backdrop" onClick={() => setHelpModal(null)}>
-          <section className="card modal" onClick={(e) => e.stopPropagation()}>
+          <section className={`card modal ${helpModal === 'terms' ? 'terms-modal' : ''}`}
+            role="dialog" aria-modal="true"
+            onClick={(e) => e.stopPropagation()}>
             {helpModal === 'privacy' ? (
               <>
                 <h3>🛡️ Privacy policy</h3>
-                <p>RoomMate tumhara data bechta nahi hai aur ads nahi dikhata.
-                  Abhi data tumhare phone/browser me hi save hota hai.
-                  UPI payment tumhare apne UPI app se hota hai — RoomMate
-                  tumhara PIN kabhi nahi dekhta aur paisa apne paas nahi rakhta.
-                  Jab cloud sync aayega, group ka data sirf us group ke
-                  members ko dikhega, public preview band rahega.</p>
+                <p>RoomMate tumhara data bechta nahi hai, ads nahi dikhata,
+                  aur koi analytics tracker nahi hai. Bina Google sign-in ke
+                  data sirf tumhare phone/browser me rehta hai. Sign-in karne
+                  par group ka data Firebase (Google, Mumbai region) par sync
+                  hota hai aur sirf us group ke members ko dikhta hai —
+                  public preview band hai. Receipt photo group ke sab members
+                  ko dikhti hai. UPI payment tumhare apne UPI app se hota hai —
+                  RoomMate tumhara PIN kabhi nahi dekhta aur paisa apne paas
+                  nahi rakhta. Poori jaankari Terms of use ke section 8 me hai.</p>
               </>
             ) : (
-              <>
-                <h3>📜 Terms of use</h3>
-                <p>RoomMate ek free, open-source (MIT) hisaab-kitab tool hai.
-                  Ye bank ya payment service nahi hai; asli payment tumhare
-                  UPI app se hota hai. Hisaab ki sahi jaankari dalna tumhari
-                  zimmedari hai. App "jaisa hai" waisa diya jata hai, bina
-                  kisi warranty ke.</p>
-              </>
+              <TermsView />
             )}
             <button className="primary wide" onClick={() => setHelpModal(null)}>Samajh gaya</button>
           </section>
@@ -1449,6 +1448,37 @@ export default function App() {
           </button>
         ))}
       </nav>
+    </div>
+  );
+}
+
+// Renders **bold** segments inside plain terms text.
+function richText(text) {
+  return text.split('**').map((part, i) => (i % 2 === 1
+    ? <strong key={i}>{part}</strong>
+    : <span key={i}>{part}</span>));
+}
+
+function TermsView() {
+  return (
+    <div className="terms-scroll">
+      <h3>📜 {TERMS_META.title}</h3>
+      <p className="muted small">
+        Effective: {TERMS_META.effectiveDate} · Version {TERMS_META.version}<br />
+        Developer: {TERMS_META.developer}
+      </p>
+      <h4>Short me samjho (Hinglish summary)</h4>
+      <ul className="terms-list">
+        {TERMS_SUMMARY_HINGLISH.map((line, i) => <li key={i}>{richText(line)}</li>)}
+      </ul>
+      <p className="muted small">Neeche poora English text hai — wahi asli agreement hai.
+        Summary aur English text me kabhi farak ho to English text maana jayega.</p>
+      {TERMS_SECTIONS.map((section) => (
+        <div key={section.heading}>
+          <h4>{section.heading}</h4>
+          {section.body.map((para, i) => <p key={i}>{richText(para)}</p>)}
+        </div>
+      ))}
     </div>
   );
 }
