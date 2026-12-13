@@ -250,3 +250,25 @@ test('amountInWords uses Indian numbering (Lakh/Crore)', async () => {
   assert.equal(amountInWords('abc'), '');
   assert.equal(amountInWords(undefined), '');
 });
+
+test('adjustExactShares slider keeps total exact and auto-adjusts others', async () => {
+  const { adjustExactShares } = await import('./money.js');
+  const start = [
+    { memberId: 'a', sharePaise: 25000 },
+    { memberId: 'b', sharePaise: 25000 },
+    { memberId: 'c', sharePaise: 25000 },
+  ];
+  const out = adjustExactShares(75000, start, 'a', 45000);
+  assert.equal(out.find((e) => e.memberId === 'a').sharePaise, 45000);
+  assert.equal(out.reduce((s, e) => s + e.sharePaise, 0), 75000);
+  assert.equal(out.find((e) => e.memberId === 'b').sharePaise, 15000);
+  // Clamp beyond total, single member, zero total, odd paise.
+  assert.equal(adjustExactShares(10001, start, 'b', 999999)
+    .reduce((s, e) => s + e.sharePaise, 0), 10001);
+  assert.deepEqual(adjustExactShares(5000, [{ memberId: 'a', sharePaise: 1 }], 'a', 100),
+    [{ memberId: 'a', sharePaise: 5000 }]);
+  assert.ok(adjustExactShares(0, start, 'a', 100).every((e) => e.sharePaise === 0));
+  const odd = adjustExactShares(10001, start, 'c', 3333);
+  assert.equal(odd.reduce((s, e) => s + e.sharePaise, 0), 10001);
+  assert.ok(odd.every((e) => e.sharePaise >= 0));
+});

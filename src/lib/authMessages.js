@@ -23,6 +23,9 @@ export function authErrorMessage(err) {
     case 'auth/popup-closed-by-user':
     case 'auth/cancelled-popup-request':
       return 'Sign-in was cancelled. Please try again.';
+    case 'auth/google-native-failed':
+      return 'Google sign-in could not finish in the app. Please check your '
+        + 'internet and try again, or sign in with email instead.';
     case 'auth/user-disabled':
       return 'This account has been disabled. Please contact the developer.';
     default:

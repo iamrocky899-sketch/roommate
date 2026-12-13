@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   toPaise, formatINR, splitEqual, splitExact, splitPercent, splitItems,
   categoryTotals, expensesToCsv, computeBalances, simplifyDebts,
-  computeAwards, upiLink, inviteCode, toPaiseSafe, amountInWords,
+  computeAwards, upiLink, inviteCode, toPaiseSafe, amountInWords, adjustExactShares,
 } from './lib/money.js';
 import {
   emptyHousehold, normalizeGroup, isValidPeriod, rentPending, rentStatus,
@@ -18,7 +18,7 @@ import { TERMS_META, TERMS_SUMMARY, TERMS_SECTIONS } from './lib/terms.js';
 import { APP_ICON } from './lib/icon.js';
 import { authErrorMessage } from './lib/authMessages.js';
 import { makeAccountBackup, mergeAccountBackup, isEmptyState } from './lib/backup.js';
-const APP_VERSION = '1.6.2';
+const APP_VERSION = '1.8.0';
 import QRCode from 'qrcode';
 import {
   mergeReceiptsIntoGroup, pendingReceipts, dataUrlBytes, RECEIPT_TARGET_BYTES,
@@ -1143,11 +1143,30 @@ export default function App() {
 
       {tab === 'home' && !view && sharedGroups.length > 0 && (
         <main>
-          <p className="eyebrow">TOTAL BALANCE</p>
-          <h1 className={`total-balance ${totalBalance >= 0 ? 'pos' : 'neg'}`}>
-            {totalBalance >= 0 ? '+' : '−'}{formatINR(Math.abs(totalBalance))} <span className="trend">↗</span>
-          </h1>
-          <p className="muted">{totalBalance >= 0 ? t('youReceive') : t('youPay')} · across all groups</p>
+          <section className="hero-card">
+            <div className="hero-main">
+              <p className="hero-label">TOTAL BALANCE</p>
+              <h1 className="hero-amount">
+                {totalBalance >= 0 ? '+' : '−'}{formatINR(Math.abs(totalBalance))}
+              </h1>
+              <p className="hero-sub">{totalBalance >= 0 ? t('youReceive') : t('youPay')} · across all groups</p>
+              <button className="hero-split-btn" onClick={() => openAdd()}>Split Now</button>
+            </div>
+            {group && !group.personal && (
+              <div className="hero-split-with">
+                <span className="hero-split-label">Split with</span>
+                <div className="hero-avatars">
+                  {group.members.slice(0, 4).map((m) => (
+                    <span key={m.id} className="hero-avatar-wrap" title={m.name}>
+                      <Avatar name={m.name} size={38} />
+                    </span>
+                  ))}
+                  <button className="hero-avatar-add" aria-label="Add expense"
+                    onClick={() => openAdd()}>＋</button>
+                </div>
+              </div>
+            )}
+          </section>
           <span className="pill-badge">✨ {sharedGroups.length} Active Group{sharedGroups.length === 1 ? '' : 's'}</span>
 
           <div className="big-actions">
@@ -1736,7 +1755,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.6.2</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.8.0</span></span><span>›</span>
             </button>
           </section>
 
@@ -1744,7 +1763,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.6.2</p>
+            <p className="muted">Split Expenses · Version 1.8.0</p>
             <p>A simple app for splitting expenses between roommates,
               friends and family — create a group, add expenses, see who
               pays whom and how much, and settle up with UPI.</p>
@@ -1772,7 +1791,7 @@ export default function App() {
               }
             }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="developer-credit">RoomMate 1.6.2 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
+          <p className="developer-credit">RoomMate 1.8.0 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 
@@ -2430,14 +2449,63 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
         : [...item.memberIds, memberId],
     });
 
+  const setSliderShare = (id, paise) => {
+    const entries = participants.map((pid) => ({
+      memberId: pid, sharePaise: toPaiseSafe(custom[pid] || 0),
+    }));
+    const adjusted = adjustExactShares(amountPaise, entries, id, paise);
+    setCustom(Object.fromEntries(adjusted.map((e) => [e.memberId, String(e.sharePaise / 100)])));
+  };
+  const chooseSplitType = (type) => {
+    setSplitType(type);
+    if (type === 'exact' && amountPaise > 0 && participants.length) {
+      const equal = splitEqual(amountPaise, participants);
+      setCustom(Object.fromEntries(equal.map((e) => [e.memberId, String(e.sharePaise / 100)])));
+    }
+  };
+
   return (
     <main>
+      <section className="receipt-card">
+        <div className="receipt-head"><span className="receipt-tag">Receipt</span></div>
+        <div className="receipt-meta">
+          <span><small>Title</small><strong>{desc.trim() || t('addExpense')}</strong></span>
+          <span className="receipt-total"><small>Total Bill</small><strong>{formatINR(amountPaise)}</strong></span>
+        </div>
+        {!solo && (
+          <div className="receipt-with">
+            <div className="avatar-stack center-stack">
+              {participants.slice(0, 5).map((id) => (
+                <Avatar key={id} name={members.find((m) => m.id === id)?.name ?? '?'} size={34} />
+              ))}
+            </div>
+            <span>Splitting With</span>
+          </div>
+        )}
+      </section>
       <section className="card">
         <h3>{t('addExpense')}</h3>
         {splitType !== 'items' ? (
           <label className="amount-label">₹
             <input className="amount-input" inputMode="decimal" placeholder="0" value={amount}
-              onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ''))} autoFocus />
+              onChange={(e) => {
+                const v = e.target.value.replace(/[^0-9.]/g, '');
+                setAmount(v);
+                // Exact/slider shares rescale with the total so they
+                // always add up (proportional, paise-exact).
+                if (splitType === 'exact' && participants.length) {
+                  const entries = participants.map((pid) => ({
+                    memberId: pid, sharePaise: toPaiseSafe(custom[pid] || 0),
+                  }));
+                  const oldSum = entries.reduce((a, x) => a + x.sharePaise, 0);
+                  const first = entries[0];
+                  const scaledFirst = oldSum > 0
+                    ? Math.round((toPaiseSafe(v) * first.sharePaise) / oldSum)
+                    : Math.round(toPaiseSafe(v) / entries.length);
+                  const adjusted = adjustExactShares(toPaiseSafe(v), entries, first.memberId, scaledFirst);
+                  setCustom(Object.fromEntries(adjusted.map((x) => [x.memberId, String(x.sharePaise / 100)])));
+                }
+              }} autoFocus />
           </label>
         ) : (
           <p className="amount-label">₹ {formatINR(amountPaise)} <span className="muted small">(items total)</span></p>
@@ -2464,7 +2532,7 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
               {[['equal', 'Equal'], ['exact', 'Exact ₹'], ['percent', 'Percentage %'],
                 ['items', 'Item-by-item 🧾'], ['treat', 'My Treat 🎉']].map(([type, label]) => (
                 <button key={type} className={splitType === type ? 'chip active' : 'chip'}
-                  onClick={() => setSplitType(type)}>{label}</button>
+                  onClick={() => chooseSplitType(type)}>{label}</button>
               ))}
             </div>
           </>
@@ -2518,11 +2586,43 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
                   onClick={() => toggle(m.id)}>{m.name}</button>
               ))}
             </div>
-            {(splitType === 'exact' || splitType === 'percent') && participants.map((id) => (
+            {splitType === 'exact' && participants.map((id, i) => {
+              const member = members.find((m) => m.id === id);
+              const sharePaise = toPaiseSafe(custom[id] || 0);
+              return (
+                <div className="slider-row" key={id}>
+                  <div className="slider-head">
+                    <span className="slider-person">
+                      <Avatar name={member?.name ?? '?'} size={30} />
+                      <strong>{id === meId ? 'Me' : member?.name}</strong>
+                    </span>
+                    <span className="slider-amount">
+                      <input className="inline-input narrow" inputMode="decimal"
+                        placeholder="₹ amount" aria-label={`${member?.name} share`}
+                        value={custom[id] ?? ''}
+                        onChange={(e) => {
+                          const v = e.target.value.replace(/[^0-9.]/g, '');
+                          if (v === '' || v.endsWith('.')) {
+                            setCustom((c) => ({ ...c, [id]: v }));
+                          } else setSliderShare(id, toPaiseSafe(v));
+                        }} />
+                    </span>
+                  </div>
+                  <input type="range" className={`split-slider tone-${i % 4}`}
+                    min="0" max={Math.max(amountPaise, 0)} step="100"
+                    value={Math.min(sharePaise, amountPaise)}
+                    disabled={amountPaise <= 0}
+                    aria-label={`Adjust ${member?.name} share`}
+                    style={{ '--fill': amountPaise > 0 ? `${(sharePaise / amountPaise) * 100}%` : '0%' }}
+                    onChange={(e) => setSliderShare(id, Number(e.target.value))} />
+                </div>
+              );
+            })}
+            {splitType === 'percent' && participants.map((id) => (
               <div className="row" key={id}>
                 <span>{members.find((m) => m.id === id)?.name}</span>
                 <input className="inline-input narrow" inputMode="decimal"
-                  placeholder={splitType === 'exact' ? '₹ amount' : '% percent'}
+                  placeholder="% percent"
                   value={custom[id] ?? ''}
                   onChange={(e) => setCustom((c) => ({ ...c, [id]: e.target.value.replace(/[^0-9.]/g, '') }))} />
               </div>

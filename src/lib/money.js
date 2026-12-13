@@ -57,6 +57,32 @@ export function splitExact(totalPaise, entries) {
   return entries;
 }
 
+// Slider split: set one member's exact share, auto-adjust the others
+// proportionally so the total always matches exactly (integer paise).
+// entries: [{memberId, sharePaise}] current shares (may not sum to
+// total yet — e.g. total just changed; then everyone rescales).
+export function adjustExactShares(totalPaise, entries, changedId, newSharePaise) {
+  if (!entries.length || totalPaise <= 0) return entries.map((e) => ({ ...e, sharePaise: 0 }));
+  const clamped = Math.max(0, Math.min(totalPaise, Math.round(newSharePaise)));
+  const others = entries.filter((e) => e.memberId !== changedId);
+  if (!others.length) return [{ memberId: changedId, sharePaise: totalPaise }];
+  const rest = totalPaise - clamped;
+  const otherSum = others.reduce((a, e) => a + Math.max(0, e.sharePaise), 0);
+  let assigned = 0;
+  const adjusted = others.map((e, i) => {
+    let share;
+    if (i === others.length - 1) share = rest - assigned;
+    else if (otherSum > 0) share = Math.round((rest * Math.max(0, e.sharePaise)) / otherSum);
+    else share = Math.round(rest / others.length);
+    share = Math.max(0, Math.min(rest - assigned, share));
+    assigned += share;
+    return { memberId: e.memberId, sharePaise: share };
+  });
+  return entries.map((e) => (e.memberId === changedId
+    ? { memberId: e.memberId, sharePaise: clamped }
+    : adjusted.find((a) => a.memberId === e.memberId)));
+}
+
 // Split by percentage (numbers that add up to 100).
 export function splitPercent(totalPaise, entries) {
   if (!entries.length) throw new Error('No percentage shares');

@@ -20,6 +20,7 @@
 import { initializeApp } from 'firebase/app';
 import {
   getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect,
+  signInWithCredential,
   getRedirectResult, signOut, onAuthStateChanged,
   signInWithEmailAndPassword, createUserWithEmailAndPassword,
   sendPasswordResetEmail, updateProfile,
@@ -69,8 +70,51 @@ export function onAuth(cb) {
   } : null));
 }
 
+// True inside the Android APK (Capacitor), false in a normal browser.
+export function isNativeApp() {
+  return Boolean(globalThis.Capacitor?.isNativePlatform?.());
+}
+
+// Native Google sign-in (Android app): Google blocks OAuth inside a
+// WebView (disallowed_useragent), so the APK uses the phone's real
+// Google account picker via @codetrix-studio/capacitor-google-auth,
+// then signs into Firebase with that ID token — same Firebase uid as
+// web Google sign-in, so sync/backup just work.
+// Needs the Firebase WEB client ID in capacitor.config.json
+// (plugins.GoogleAuth.androidClientId) + the app's SHA-1 registered
+// in Firebase Console; see README "Native Google Sign-In (Android)".
+async function signInGoogleNative() {
+  const { GoogleAuth } = await import('@codetrix-studio/capacitor-google-auth');
+  let googleUser;
+  try {
+    googleUser = await GoogleAuth.signIn();
+  } catch (err) {
+    // Plugin rejects with Google status codes: 12501 = user cancelled,
+    // 10 = developer error (SHA-1 / client ID not registered yet),
+    // 7 = network error. Map to codes lib/authMessages.js understands.
+    const raw = String(err?.code ?? err?.message ?? '');
+    const code = raw.includes('12501') ? 'auth/cancelled-popup-request'
+      : raw.includes('7') && /network/i.test(raw) ? 'auth/network-request-failed'
+        : 'auth/google-native-failed';
+    const mapped = new Error(err?.message ?? 'Google sign-in failed');
+    mapped.code = code;
+    throw mapped;
+  }
+  const idToken = googleUser?.authentication?.idToken;
+  if (!idToken) {
+    const err = new Error('Google did not return an ID token');
+    err.code = 'auth/google-native-failed';
+    throw err;
+  }
+  await signInWithCredential(auth, GoogleAuthProvider.credential(idToken));
+}
+
 export async function signInGoogle() {
   ensure();
+  if (isNativeApp()) {
+    await signInGoogleNative();
+    return;
+  }
   const provider = new GoogleAuthProvider();
   try {
     await signInWithPopup(auth, provider);
@@ -111,6 +155,14 @@ export async function resetPasswordEmail(email) {
 export async function signOutCloud() {
   ensure();
   await signOut(auth);
+  if (isNativeApp()) {
+    // Also forget the native Google account so the account picker
+    // shows again next time (best-effort; Firebase is already out).
+    try {
+      const { GoogleAuth } = await import('@codetrix-studio/capacitor-google-auth');
+      await GoogleAuth.signOut();
+    } catch { /* ignore */ }
+  }
 }
 
 // Firestore hard limit is 1 MiB per document. A year of group data is
