@@ -18,10 +18,11 @@ import { TERMS_META, TERMS_SUMMARY, TERMS_SECTIONS } from './lib/terms.js';
 import { APP_ICON } from './lib/icon.js';
 import { authErrorMessage } from './lib/authMessages.js';
 import { makeAccountBackup, mergeAccountBackup, isEmptyState } from './lib/backup.js';
-const APP_VERSION = '1.6.1';
+const APP_VERSION = '1.6.2';
 import QRCode from 'qrcode';
 import {
   mergeReceiptsIntoGroup, pendingReceipts, dataUrlBytes, RECEIPT_TARGET_BYTES,
+  removeReceiptFromExpense, applyDeletedReceiptQueue, orphanReceiptIds,
 } from './lib/receipts.js';
 // Firebase loads lazily (only after sign-in) so the local app stays light.
 let cloudPromise = null;
@@ -33,13 +34,37 @@ const readDeletedReceipts = () => {
   try { return JSON.parse(localStorage.getItem(DELETED_RECEIPTS_KEY)) ?? []; }
   catch { return []; }
 };
-const queueDeletedReceipt = (groupId, expenseId) => {
-  try {
-    const q = readDeletedReceipts();
-    q.push({ groupId, expenseId });
-    localStorage.setItem(DELETED_RECEIPTS_KEY, JSON.stringify(q));
-  } catch { /* storage full — orphan receipt doc is harmless */ }
+const writeDeletedReceipts = (q) => {
+  try { localStorage.setItem(DELETED_RECEIPTS_KEY, JSON.stringify(q)); } catch { /* ignore */ }
 };
+// Queue a server receipt deletion BEFORE trying it, so it survives
+// app close / offline / logged-out and is retried on sign-in or
+// reconnect. The photo must leave the server, not just this phone,
+// otherwise server storage keeps growing with deleted bills.
+const queueDeletedReceipt = (groupId, expenseId) => {
+  const q = readDeletedReceipts();
+  if (!q.some((d) => d.groupId === groupId && d.expenseId === expenseId)) {
+    q.push({ groupId, expenseId });
+    writeDeletedReceipts(q);
+  }
+};
+const unqueueDeletedReceipt = (groupId, expenseId) => {
+  writeDeletedReceipts(readDeletedReceipts()
+    .filter((d) => !(d.groupId === groupId && d.expenseId === expenseId)));
+};
+// Delete every queued receipt doc from the server; failures stay
+// queued for the next sign-in / reconnect (never silently dropped).
+async function processDeletedReceiptQueue(cloud) {
+  const q = readDeletedReceipts();
+  if (!q.length) return 0;
+  const failed = [];
+  for (const d of q) {
+    try { await cloud.deleteReceipt(d.groupId, d.expenseId); }
+    catch { failed.push(d); }
+  }
+  writeDeletedReceipts(failed);
+  return failed.length;
+}
 // Category ids stay stable in saved data; labels are English only.
 const CATEGORIES = [
   { id: 'Khana', label: 'Food' }, { id: 'Grocery', label: 'Grocery' },
@@ -153,6 +178,7 @@ export default function App() {
   const [showInviteQr, setShowInviteQr] = useState(false);
   const [helpModal, setHelpModal] = useState(null);
   const [deleteModal, setDeleteModal] = useState(null); // {type, member?}
+  const [deletingGroup, setDeletingGroup] = useState(false);
   const [notifPerm, setNotifPerm] = useState(
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported');
   const t = makeT(); // English only
@@ -177,6 +203,7 @@ export default function App() {
   const backupHashRef = useRef(''); // snapshot JSON last backed up
   const backupReadyRef = useRef(null); // uid whose restore check finished
   const receiptSyncedRef = useRef(new Map()); // groupId/expenseId -> dataUrl uploaded
+  const orphanCleanupRef = useRef(new Set()); // receipt docs already cleanup-attempted
 
   const cloudRef = useRef(null);
   // Firebase Auth state — only load Firebase if user signed in before.
@@ -277,6 +304,9 @@ export default function App() {
             setBackupInfo((b) => ({ ...b, lastAt: backup.updatedAt ?? b.lastAt }));
           }
         } catch { /* backup rules may not be published yet; group sync still works */ }
+        // Photos deleted while logged out/offline: strip them locally
+        // first so uploadAll below can never re-upload them.
+        cur = { ...cur, groups: applyDeletedReceiptQueue(cur.groups, readDeletedReceipts()) };
         cur = applyRecurring(cur);
         if (cancelled) return;
         stateRef.current = cur;
@@ -295,10 +325,10 @@ export default function App() {
         if (receiptErrors.length) {
           setSyncMsg('⚠️ Some receipt photos could not be uploaded — the photo may be too large, or the rules may not be published yet.');
         }
-        for (const d of readDeletedReceipts()) {
-          try { await cloud.deleteReceipt(d.groupId, d.expenseId); } catch { /* already gone */ }
+        const receiptDeleteFailures = await processDeletedReceiptQueue(cloud);
+        if (receiptDeleteFailures) {
+          setSyncMsg('⚠️ Some deleted receipt photos could not be removed from the server yet — they will be retried automatically.');
         }
-        try { localStorage.removeItem(DELETED_RECEIPTS_KEY); } catch { /* ignore */ }
         // Initial account backup of the merged state; from here the
         // auto-backup effect keeps it current on every change.
         backupReadyRef.current = cloudUser.uid; setBackupReadyUid(cloudUser.uid);
@@ -540,6 +570,26 @@ export default function App() {
     return () => { dead = true; };
   }, [state.groups, cloudUser, appVisible]);
 
+  // Reconnect/resume: retry queued server receipt deletions so a
+  // photo deleted offline still leaves the server (storage cleanup).
+  useEffect(() => {
+    if (!cloudUser || !appVisible || backupReadyUid !== cloudUser.uid) return undefined;
+    if (!readDeletedReceipts().length) return undefined;
+    let dead = false;
+    const run = () => {
+      loadCloud().then(async (cloud) => {
+        cloudRef.current = cloud;
+        const failures = await processDeletedReceiptQueue(cloud);
+        if (!dead && failures) {
+          setSyncMsg('⚠️ Some deleted receipt photos could not be removed from the server yet — they will be retried automatically.');
+        }
+      }).catch(() => {});
+    };
+    run();
+    window.addEventListener('online', run);
+    return () => { dead = true; window.removeEventListener('online', run); };
+  }, [cloudUser, appVisible, backupReadyUid]);
+
   useEffect(() => {
     // Signed in: receipt photos live in the cloud and are re-fetched
     // when the group opens, so do not cache a year of photos in
@@ -598,16 +648,47 @@ export default function App() {
     loadCloud().then((cloud) => {
       if (dead) return;
       cloudRef.current = cloud;
-      unwatch = cloud.watchReceipts(activeGroupId, (byExpense) => {
+      unwatch = cloud.watchReceipts(activeGroupId, (byExpense, metaByExpense = {}) => {
+        // A receipt doc we knew about is gone from the server: some
+        // member deleted the photo. Remove it here too and never
+        // re-upload it.
+        const serverDeleted = [...receiptSyncedRef.current.keys()]
+          .filter((key) => key.startsWith(`${activeGroupId}/`)
+            && !(key.slice(activeGroupId.length + 1) in byExpense))
+          .map((key) => key.slice(activeGroupId.length + 1));
+        for (const expenseId of serverDeleted) {
+          receiptSyncedRef.current.delete(`${activeGroupId}/${expenseId}`);
+        }
         // Mark as synced so the upload effect does not echo them back.
         for (const [expenseId, dataUrl] of Object.entries(byExpense)) {
           receiptSyncedRef.current.set(`${activeGroupId}/${expenseId}`, dataUrl);
+        }
+        // Storage cleanup: old receipt docs whose expense is gone
+        // (orphans) are deleted from the server. Recent docs are
+        // never touched — their expense may still be syncing.
+        const openGroup = stateRef.current.groups.find((g) => g.id === activeGroupId);
+        if (openGroup) {
+          for (const expenseId of orphanReceiptIds(openGroup, metaByExpense)) {
+            const key = `${activeGroupId}/${expenseId}`;
+            if (orphanCleanupRef.current.has(key)) continue;
+            orphanCleanupRef.current.add(key);
+            cloud.deleteReceipt(activeGroupId, expenseId).catch(() => {
+              orphanCleanupRef.current.delete(key); // retry next open
+            });
+          }
         }
         setState((st) => {
           let changed = false;
           const groups = st.groups.map((g) => {
             if (g.id !== activeGroupId) return g;
-            const merged = mergeReceiptsIntoGroup(g, byExpense);
+            let merged = mergeReceiptsIntoGroup(g, byExpense, metaByExpense);
+            if (serverDeleted.length
+              && merged.expenses.some((e) => serverDeleted.includes(e.id) && (e.receipt || e.hasReceipt))) {
+              merged = { ...merged, updatedAt: Date.now(),
+                expenses: merged.expenses.map((e) => (serverDeleted.includes(e.id)
+                  ? removeReceiptFromExpense(e, e.receiptDeletedAt ?? Date.now())
+                  : e)) };
+            }
             if (merged !== g) changed = true;
             return merged;
           });
@@ -875,15 +956,32 @@ export default function App() {
     if (state.groups.length <= 1) { setDeleteModal({ type: 'last-group' }); return; }
     setDeleteModal({ type: 'confirm' });
   };
-  const confirmDeleteGroup = () => {
+  const confirmDeleteGroup = async () => {
     if (!isCreator || membersBlockingDelete(group).length) {
       setDeleteModal({ type: isCreator ? 'members-remain' : 'not-creator' });
       return;
     }
     if (cloudUser) {
-      loadCloud().then((cloud) => cloud.deleteCloudGroup(group)).catch(() => {
-        setSyncMsg('⚠️ The group could not be deleted from the cloud — check your internet/rules.');
-      });
+      // Delete from the server FIRST — including every receipt photo
+      // in the subcollection. If that fails, keep the group so the
+      // photos are not orphaned on the server forever.
+      setDeletingGroup(true);
+      try {
+        const cloud = cloudRef.current ?? await loadCloud();
+        cloudRef.current = cloud;
+        await cloud.deleteCloudGroup(group);
+      } catch {
+        setDeletingGroup(false);
+        setSyncMsg('⚠️ The group could not be deleted from the server (its receipt photos included) — check your internet and try again. Nothing was deleted.');
+        return;
+      }
+      setDeletingGroup(false);
+    } else {
+      // Logged out: queue every receipt photo for server deletion on
+      // next sign-in, so server storage is still cleaned up.
+      for (const e of group.expenses ?? []) {
+        if (e.receipt || e.hasReceipt) queueDeletedReceipt(group.id, e.id);
+      }
     }
     setState((st) => {
       const groups = st.groups.filter((g) => g.id !== group.id);
@@ -907,20 +1005,40 @@ export default function App() {
       .map((e) => ({ ...e, groupId: g.id, groupName: g.name }))),
   } : { groups: [], expenses: [] };
 
+  // Delete a receipt photo from the SERVER too (not just this phone),
+  // so server storage stays maintained. Queued first: offline or
+  // logged-out deletions retry on reconnect/sign-in automatically.
+  const deleteReceiptFromServer = (groupId, expenseId) => {
+    queueDeletedReceipt(groupId, expenseId);
+    receiptSyncedRef.current.delete(`${groupId}/${expenseId}`);
+    if (!cloudUser) {
+      setSyncMsg('🧾 Receipt photo removed from this phone — it will be deleted from the server when you sign in.');
+      return;
+    }
+    loadCloud().then(async (cloud) => {
+      cloudRef.current = cloud;
+      await cloud.deleteReceipt(groupId, expenseId);
+      unqueueDeletedReceipt(groupId, expenseId);
+    }).catch(() => {
+      setSyncMsg('⚠️ Receipt photo removed here, but the server copy could not be deleted yet — it will retry automatically when you are back online.');
+    });
+  };
   const expenseRowProps = (e) => ({
     expense: e, nameOf, meId: state.me.id, t, paidByLabel: t('paidBy'),
     onDelete: () => {
       updateGroup((g) => ({ ...g, expenses: g.expenses.filter((x) => x.id !== e.id) }));
-      receiptSyncedRef.current.delete(`${group.id}/${e.id}`);
-      if (e.receipt || e.hasReceipt) {
-        if (cloudUser) {
-          loadCloud().then((cloud) => cloud.deleteReceipt(group.id, e.id)).catch(() => {
-            queueDeletedReceipt(group.id, e.id);
-          });
-        } else {
-          queueDeletedReceipt(group.id, e.id);
-        }
-      }
+      if (e.receipt || e.hasReceipt) deleteReceiptFromServer(group.id, e.id);
+      else receiptSyncedRef.current.delete(`${group.id}/${e.id}`);
+    },
+    // Photo-only delete: expense stays, photo leaves phone + server
+    // for every member (hasReceipt flag syncs via the group doc).
+    onRemoveReceipt: () => {
+      updateGroup((g) => ({
+        ...g,
+        expenses: g.expenses.map((x) => (x.id === e.id
+          ? removeReceiptFromExpense(x) : x)),
+      }));
+      deleteReceiptFromServer(group.id, e.id);
     },
     onComment: (text) => updateGroup((g) => ({
       ...g,
@@ -1618,7 +1736,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.6.1</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.6.2</span></span><span>›</span>
             </button>
           </section>
 
@@ -1626,7 +1744,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.6.1</p>
+            <p className="muted">Split Expenses · Version 1.6.2</p>
             <p>A simple app for splitting expenses between roommates,
               friends and family — create a group, add expenses, see who
               pays whom and how much, and settle up with UPI.</p>
@@ -1654,7 +1772,7 @@ export default function App() {
               }
             }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="developer-credit">RoomMate 1.6.1 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
+          <p className="developer-credit">RoomMate 1.6.2 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 
@@ -1742,8 +1860,8 @@ export default function App() {
                 <p>The group "{group.name}" will be deleted forever —
                   all its accounts, chat and receipt photos will be gone.
                   This cannot be undone.</p>
-                <button className="danger wide" onClick={confirmDeleteGroup}>
-                  Yes, delete the group</button>
+                <button className="danger wide" disabled={deletingGroup} onClick={confirmDeleteGroup}>
+                  {deletingGroup ? 'Deleting from server…' : 'Yes, delete the group'}</button>
                 <button className="ghost wide" onClick={() => setDeleteModal(null)}>Cancel</button>
               </>
             )}
@@ -2087,8 +2205,9 @@ function Members({ group, meId, balances, t, onAdd, onUpi, isAdmin, onRemove }) 
   );
 }
 
-function ExpenseRow({ expense: e, nameOf, t, paidByLabel, onDelete, onComment }) {
+function ExpenseRow({ expense: e, nameOf, t, paidByLabel, onDelete, onRemoveReceipt, onComment }) {
   const [open, setOpen] = useState(false);
+  const [confirmRemoveReceipt, setConfirmRemoveReceipt] = useState(false);
   const [text, setText] = useState('');
   const comments = e.comments ?? [];
   return (
@@ -2118,6 +2237,30 @@ function ExpenseRow({ expense: e, nameOf, t, paidByLabel, onDelete, onComment })
             </a>
           ) : e.hasReceipt && (
             <p className="muted small">🧾 Receipt photo is loading — stay signed in with internet on; all group members can see it.</p>
+          )}
+          {(e.receipt || e.hasReceipt) && onRemoveReceipt && (
+            <p>
+              <button className="ghost small" onClick={() => setConfirmRemoveReceipt(true)}>
+                🗑️ Delete receipt photo
+              </button>
+            </p>
+          )}
+          {confirmRemoveReceipt && (
+            <div className="modal-backdrop" role="dialog" aria-modal="true">
+              <section className="card modal">
+                <h3>🗑️ Delete this receipt photo?</h3>
+                <p>The bill photo for “{e.desc}” will be deleted from this
+                  phone <strong>and from the server</strong>, for every group
+                  member. The expense itself will stay. This cannot be undone.</p>
+                <button className="danger wide" onClick={() => {
+                  setConfirmRemoveReceipt(false);
+                  onRemoveReceipt();
+                }}>Yes, delete the photo everywhere</button>
+                <button className="ghost wide" onClick={() => setConfirmRemoveReceipt(false)}>
+                  Cancel
+                </button>
+              </section>
+            </div>
           )}
           {e.items?.length > 0 && (
             <p className="muted small">

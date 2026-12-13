@@ -50,7 +50,7 @@ MIT — free to use, modify and share. Just keep the license notice.
 
 ---
 
-## What is built so far (v1.6.1)
+## What is built so far (v1.6.2)
 
 - Welcome/login opening screen (TRACK · SPLIT · SETTLE): sign in with Google or email+password, or continue without signing in; straight to Home after sign-in, Create/Join Group from Home. Email/password sign-in needs the Email/Password provider enabled in Firebase Console (Authentication -> Sign-in method).
 
@@ -156,10 +156,16 @@ Storage/Blaze needed, everything is **₹0**. Free Spark Firestore
 includes 1 GiB of storage; at ~90KB/photo that is roughly **10,000
 receipts**. Without sign-in the photo stays on the phone and uploads
 automatically after sign-in. Deleting an expense also deletes its
-cloud receipt. Note: the updated `firestore.rules` must be **Published**
+cloud receipt, and **Delete receipt photo** on an expense removes
+only the photo — from the phone *and from the server*, for every
+member — so server storage stays maintained. Deletions made offline
+or logged out are queued and retried on reconnect/sign-in, old
+orphan receipt docs are cleaned up when a group opens, and deleting
+a group deletes all its receipt photos from the server first.
+Note: the updated `firestore.rules` must be **Published**
 again in the Firebase Console for this to work.
 
-## 💾 Automatic account backup & restore (v1.6.1)
+## 💾 Automatic account backup & restore (v1.6.2)
 
 While signed in (Google or email), the whole app — shared groups,
 **Personal Expenses (always separate, never mixed with groups)** and

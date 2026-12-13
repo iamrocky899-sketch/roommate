@@ -97,3 +97,19 @@ test('deleted groups stay deleted and local receipt photos survive merge', () =>
   assert.equal(merged.groups.some((g) => g.id === 'gone'), false);
   assert.equal(merged.groups[0].expenses[0].receipt, 'data:image/jpeg;base64,BBBB');
 });
+
+test('deleted receipt photo never comes back via backup merge', () => {
+  const local = state([
+    group('g1', 900, [expense('e1', 10000, 'me1',
+      { receipt: 'data:image/jpeg;base64,BBBB', hasReceipt: true })]),
+  ]);
+  const remote = state([
+    group('g1', 1000, [expense('e1', 10000, 'me1',
+      { hasReceipt: false, receiptDeletedAt: 950 })]),
+  ]);
+  const backup = makeAccountBackup(remote, { uid: 'uid1', now: 1000 });
+  assert.equal(backup.state.groups[0].expenses[0].hasReceipt, false);
+  const merged = mergeAccountBackup(local, backup, { uid: 'uid1' });
+  assert.equal(merged.groups[0].expenses[0].receipt, undefined);
+  assert.equal(merged.groups[0].expenses[0].hasReceipt, false);
+});

@@ -145,10 +145,11 @@ export function groupDocForCloud(group, uid) {
 export async function deleteCloudGroup(group) {
   ensure();
   // Receipts subcollection first (Firestore does not cascade deletes).
-  try {
-    const snap = await getDocs(collection(db, 'groups', group.id, 'receipts'));
-    await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
-  } catch { /* receipts may not exist / rules not published yet */ }
+  // Errors are NOT swallowed: if a receipt photo cannot be deleted
+  // from the server, the group must stay, otherwise the photos would
+  // be orphaned on the server forever (rules need the group doc).
+  const snap = await getDocs(collection(db, 'groups', group.id, 'receipts'));
+  await Promise.all(snap.docs.map((d) => deleteDoc(d.ref)));
   // Invite code before the group: its rules get() the group doc, so
   // if the group goes first, the code cannot be deleted.
   if (group.code) {
@@ -184,7 +185,7 @@ export async function uploadAll(groups, uid) {
   for (const g of groups) {
     out.push(await uploadGroup(g, uid));
     for (const e of g.expenses ?? []) {
-      if (!e.receipt) continue;
+      if (!e.receipt || e.receiptDeletedAt) continue;
       try { await uploadReceipt(g.id, e, uid); }
       catch (err) { receiptErrors.push({ groupId: g.id, expenseId: e.id, err }); }
     }
@@ -212,16 +213,20 @@ export async function deleteReceipt(groupId, expenseId) {
   await deleteDoc(doc(db, 'groups', groupId, 'receipts', expenseId));
 }
 
-// Live listener for one group's receipts: cb({expenseId: dataUrl}).
+// Live listener for one group's receipts:
+// cb({expenseId: dataUrl}, {expenseId: {updatedAt, uploadedBy}}).
+// The meta lets the app spot deleted/orphan receipt docs safely.
 export function watchReceipts(groupId, cb, onError) {
   ensure();
   return onSnapshot(collection(db, 'groups', groupId, 'receipts'), (snap) => {
     const byExpense = {};
+    const metaByExpense = {};
     for (const d of snap.docs) {
-      const { dataUrl } = d.data();
+      const { dataUrl, updatedAt, uploadedBy } = d.data();
+      metaByExpense[d.id] = { updatedAt: updatedAt ?? null, uploadedBy: uploadedBy ?? null };
       if (typeof dataUrl === 'string' && dataUrl) byExpense[d.id] = dataUrl;
     }
-    cb(byExpense);
+    cb(byExpense, metaByExpense);
   }, (err) => onError?.(err));
 }
 
@@ -250,9 +255,14 @@ export function mergeGroups(local, remote) {
         // Never lose creator fields: keep the local ones if remote lacks them.
         creatorId: r.creatorId ?? l?.creatorId ?? null,
         creatorUid: r.creatorUid ?? l?.creatorUid ?? null,
-        expenses: (r.expenses ?? []).map((e) => (receipts.has(e.id)
+        // A receipt deleted by any member carries receiptDeletedAt
+        // in the newer group doc: it must disappear here too — never
+        // resurrect it from the local copy or re-upload it. Without
+        // the tombstone, a local-only photo (not uploaded yet) is
+        // preserved so a rename by another member cannot lose it.
+        expenses: (r.expenses ?? []).map((e) => (!e.receiptDeletedAt && receipts.has(e.id)
           ? { ...e, receipt: receipts.get(e.id), hasReceipt: true }
-          : { ...e, hasReceipt: Boolean(e.hasReceipt) })),
+          : { ...e, hasReceipt: Boolean(e.hasReceipt && !e.receiptDeletedAt) })),
       });
     }
   }

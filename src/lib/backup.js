@@ -18,7 +18,9 @@ export const BACKUP_DOC_LIMIT_BYTES = 950 * 1024;
 const stripReceipts = (g) => ({
   ...g,
   expenses: (g.expenses ?? []).map(({ receipt, ...e }) => ({
-    ...e, hasReceipt: Boolean(receipt || e.hasReceipt),
+    ...e,
+    // Deleted photo stays deleted in backups too.
+    hasReceipt: Boolean(receipt || (e.hasReceipt && !e.receiptDeletedAt)),
   })),
 });
 
@@ -94,6 +96,13 @@ function pickNewerGroup(local, remote) {
     creatorId: winner.creatorId ?? loser.creatorId ?? null,
     creatorUid: winner.creatorUid ?? loser.creatorUid ?? null,
     expenses: (winner.expenses ?? []).map((e) => {
+      // A deleted photo (receiptDeletedAt tombstone) must never come
+      // back via backup; a local-only photo without a tombstone is
+      // preserved so it is not lost before upload.
+      if (e.receiptDeletedAt) {
+        const { receipt, ...rest } = e;
+        return { ...rest, hasReceipt: false };
+      }
       const photo = localReceipts.get(e.id) ?? receipts.get(e.id);
       return photo ? { ...e, receipt: photo, hasReceipt: true } : e;
     }),
