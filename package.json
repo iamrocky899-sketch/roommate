@@ -1,11 +1,14 @@
 {
   "dependencies": {
+    "@capacitor/android": "^6.2.4",
+    "@capacitor/core": "^6.2.4",
     "firebase": "^13.5.0",
     "qrcode": "^1.5.4",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
   "devDependencies": {
+    "@capacitor/cli": "^6.2.4",
     "@vitejs/plugin-react": "^4.4.1",
     "vite": "^6.3.5"
   },
@@ -15,8 +18,8 @@
     "build": "vite build",
     "dev": "vite",
     "preview": "vite preview",
-    "test": "node --test src/lib/money.test.js src/lib/household.test.js src/lib/receipts.test.js src/lib/year-simulation.test.js"
+    "test": "node --test src/lib/money.test.js src/lib/household.test.js src/lib/receipts.test.js src/lib/year-simulation.test.js src/lib/authMessages.test.js"
   },
   "type": "module",
-  "version": "1.4.2"
+  "version": "1.5.0"
 }

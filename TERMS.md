@@ -1,7 +1,7 @@
 # RoomMate — Terms & Conditions
 
 **Effective date:** 12 December 2026  
-**Version:** 1.4.2  
+**Version:** 1.5.0  
 **Developer: Rakibul Islam (Rocky)**  
 **Contact:** https://github.com/iamrocky899-sketch/roommate
 

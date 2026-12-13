@@ -368,3 +368,69 @@ h4 { margin: 18px 0 6px; }
 }
 
 .amount-words { color: var(--muted); font-size: 14px; margin: 2px 0 10px; }
+
+/* Welcome / login screen */
+.welcome {
+  min-height: 100dvh; display: flex; flex-direction: column;
+  padding: 48px 24px calc(28px + env(safe-area-inset-bottom));
+}
+.welcome-brand {
+  display: flex; align-items: center; justify-content: center; gap: 14px;
+  font-size: 34px; font-weight: 800; letter-spacing: -0.01em;
+}
+.welcome-brand img { border-radius: 16px; }
+.welcome-brand strong { color: var(--accent-2); }
+.welcome-words {
+  margin: 64px 0 14px; text-align: center;
+  font-size: clamp(56px, 17vw, 84px); line-height: 1.04;
+  font-weight: 900; letter-spacing: -0.01em;
+}
+.welcome-words span { display: block; }
+.welcome-subtitle {
+  text-align: center; color: var(--muted);
+  font-size: 20px; font-weight: 600; margin: 0 0 56px;
+}
+.welcome-actions, .welcome-form {
+  display: flex; flex-direction: column; gap: 16px;
+  width: 100%; max-width: 440px; margin: 0 auto;
+}
+.welcome-form label { margin: 0; }
+.welcome-google, .welcome-email {
+  display: flex; align-items: center; justify-content: center; gap: 16px;
+  width: 100%; padding: 20px 24px; border-radius: 999px;
+  font-size: 18px; font-weight: 800; letter-spacing: 0.03em;
+}
+.welcome-google {
+  border: none; color: #fff;
+  background: linear-gradient(90deg, var(--accent), var(--accent-2));
+  box-shadow: 0 12px 32px rgba(37, 99, 235, 0.45);
+}
+.welcome-email {
+  background: transparent; color: var(--text);
+  border: 1.5px solid var(--border);
+}
+.welcome-google:disabled, .welcome-email:disabled { opacity: 0.55; }
+.google-g-badge {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 40px; height: 40px; border-radius: 50%; background: #fff; flex: none;
+}
+.welcome-mail-icon { font-size: 22px; line-height: 1; }
+.welcome-guest-link {
+  background: none; border: none; color: var(--muted);
+  font-size: 15px; font-weight: 600; padding: 8px; text-align: center;
+}
+.welcome-guest-link:disabled { opacity: 0.55; }
+.welcome-msg {
+  max-width: 440px; margin: 18px auto 0; text-align: center;
+  color: var(--neg); font-size: 15px; line-height: 1.5;
+}
+.welcome-footer { margin-top: auto; padding-top: 48px; }
+.welcome-links {
+  display: flex; align-items: center; justify-content: center; gap: 22px;
+  color: var(--muted); font-size: 15px; font-weight: 700; letter-spacing: 0.12em;
+}
+.welcome-links button, .welcome-links a {
+  background: none; border: none; color: var(--muted); text-decoration: none;
+  font: inherit; letter-spacing: inherit; padding: 6px 2px; cursor: pointer;
+}
+.welcome-footer .developer-credit { margin-top: 14px; }

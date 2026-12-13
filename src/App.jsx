@@ -15,6 +15,7 @@ import {
 import { makeT } from './lib/i18n.js';
 import { TERMS_META, TERMS_SUMMARY, TERMS_SECTIONS } from './lib/terms.js';
 import { APP_ICON } from './lib/icon.js';
+import { authErrorMessage } from './lib/authMessages.js';
 import QRCode from 'qrcode';
 import {
   mergeReceiptsIntoGroup, pendingReceipts, dataUrlBytes, RECEIPT_TARGET_BYTES,
@@ -66,9 +67,10 @@ function migrate(raw) {
   if (Array.isArray(raw.groups)) {
     const groups = raw.groups.filter((g) => g && g.id && Array.isArray(g.members) && g.members.length)
       .map((g) => normalizeGroup(g, raw.me?.id));
-    if (!raw.me?.id || !groups.length) return null;
+    if (!raw.me?.id) return null;
     return { ...raw, lang: 'english', groups,
-      activeGroupId: groups.some((g) => g.id === raw.activeGroupId) ? raw.activeGroupId : groups[0].id };
+      activeGroupId: groups.some((g) => g.id === raw.activeGroupId)
+        ? raw.activeGroupId : groups[0]?.id ?? null };
   }
   if (raw.me && raw.group) {
     const g = {
@@ -153,6 +155,9 @@ export default function App() {
   const t = makeT(); // English only
   const settings = state.settings;
   const [cloudUser, setCloudUser] = useState(null);
+  // First launch (no profile yet) opens on the welcome/login screen.
+  // Existing users skip it; sign-out brings it back.
+  const [showWelcome, setShowWelcome] = useState(() => !state.me);
   const [storageError, setStorageError] = useState('');
   const [syncMsg, setSyncMsg] = useState('');
   const stateRef = useRef(state);
@@ -172,24 +177,61 @@ export default function App() {
     return () => { dead = true; unsub?.(); };
   }, []);
 
+  const ensureCloudAuth = async () => {
+    const cloud = await loadCloud();
+    cloudRef.current = cloud;
+    localStorage.setItem('roommate-cloud', '1');
+    cloud.onAuth(setCloudUser);
+    return cloud;
+  };
   const handleSignIn = async () => {
     try {
-      const cloud = await loadCloud();
-      cloudRef.current = cloud;
-      localStorage.setItem('roommate-cloud', '1');
-      cloud.onAuth(setCloudUser);
+      const cloud = await ensureCloudAuth();
       await cloud.signInGoogle();
-    } catch { setSyncMsg('⚠️ Sign-in failed — please try again.'); }
+      return null;
+    } catch (err) {
+      const msg = authErrorMessage(err);
+      setSyncMsg(`⚠️ ${msg}`);
+      return msg;
+    }
+  };
+  const handleEmailAuth = async (mode, email, password, name) => {
+    try {
+      const cloud = await ensureCloudAuth();
+      if (mode === 'create') await cloud.createAccountEmail(email, password, name);
+      else await cloud.signInEmail(email, password);
+      return null;
+    } catch (err) { return authErrorMessage(err); }
+  };
+  const handleResetPassword = async (email) => {
+    try {
+      const cloud = await ensureCloudAuth();
+      await cloud.resetPasswordEmail(email);
+      return null;
+    } catch (err) { return authErrorMessage(err); }
   };
   const handleSignOut = async () => {
     try { await cloudRef.current?.signOutCloud(); } catch { /* ignore */ }
     localStorage.removeItem('roommate-cloud');
     setCloudUser(null); setSyncMsg('');
+    setView(null); setTab('home'); setShowWelcome(true);
   };
 
   // On sign-in: tag self with uid, upload local groups, then live-watch.
   useEffect(() => {
     if (!cloudUser) return undefined;
+    setShowWelcome(false);
+    // First launch + sign-in: profile comes from the account, then
+    // straight to Home (Create/Join live there — no group form).
+    if (!stateRef.current.me) {
+      const name = cloudUser.name
+        || cloudUser.email.split('@')[0] || 'RoomMate user';
+      setState((st) => (st.me ? st : {
+        ...st,
+        me: { id: cloudUser.uid, name, upiId: '', uid: cloudUser.uid },
+        settings: { ...st.settings, email: cloudUser.email || st.settings.email },
+      }));
+    }
     let unwatch = null;
     let cancelled = false;
     (async () => {
@@ -242,7 +284,15 @@ export default function App() {
             const groups = cloud.mergeGroups(st.groups, remote.filter((g) => !deleted.has(g.id)));
             const activeGroupId = groups.some((g) => g.id === st.activeGroupId)
               ? st.activeGroupId : groups[0]?.id ?? st.activeGroupId;
-            return { ...st, groups, activeGroupId };
+            // Reinstall / new phone: if my uid is a member under a
+            // different local id, adopt that id so balances match.
+            let me = st.me;
+            if (me && !groups.some((g) => g.members.some((m) => m.id === me.id))) {
+              const mine = groups.flatMap((g) => g.members)
+                .find((m) => m.uid === cloudUser.uid);
+              if (mine) me = { ...me, id: mine.id, name: mine.name || me.name, upiId: mine.upiId ?? me.upiId };
+            }
+            return { ...st, me, groups, activeGroupId };
           });
           setSyncMsg('☁️ Live sync is on — everyone sees the same accounts on their phone.');
         }, () => setSyncMsg('⚠️ Sync stopped — please check whether the Firestore rules are published.'));
@@ -379,24 +429,35 @@ export default function App() {
   const balances = useMemo(() => (group ? groupBalances(group) : {}), [group]);
   const payments = useMemo(() => simplifyDebts(balances), [balances]);
 
-  if (!state.me || !group) {
+  if (showWelcome || !state.me) {
     return (
-      <Onboarding
-        onDone={({ myName, myUpi, groupName, groupType, friendNames }) => {
-          const me = { id: uid(), name: myName, upiId: myUpi };
-          const members = [me, ...friendNames.map((name) => ({ id: uid(), name, upiId: '' }))];
-          const g = emptyGroup({ name: groupName, type: groupType, members });
-          setState((s) => ({ ...s, me, lang: 'english', groups: [g], activeGroupId: g.id }));
-        }}
-      />
+      <>
+        <Welcome
+          existingName={state.me?.name ?? ''}
+          onGoogle={handleSignIn}
+          onEmail={handleEmailAuth}
+          onReset={handleResetPassword}
+          onGuest={(name) => {
+            setState((s) => (s.me
+              ? { ...s, me: { ...s.me, name } }
+              : { ...s, lang: 'english',
+                  me: { id: uid(), name, upiId: '' } }));
+            setShowWelcome(false); setTab('home'); setView(null);
+          }}
+          onHelp={setHelpModal}
+        />
+        {helpModal && (
+          <HelpModal kind={helpModal} onClose={() => setHelpModal(null)} />
+        )}
+      </>
     );
   }
 
   const nameOf = (id) => memberName(group, id);
-  const upiOf = (id) => group.members.find((m) => m.id === id)?.upiId ?? '';
+  const upiOf = (id) => group?.members.find((m) => m.id === id)?.upiId ?? '';
   const myBalance = balances[state.me.id] ?? 0;
-  const allSettled = payments.length === 0 && group.expenses.length > 0;
-  const isAdmin = group.adminId === state.me.id;
+  const allSettled = payments.length === 0 && (group?.expenses.length ?? 0) > 0;
+  const isAdmin = group?.adminId === state.me.id;
   const isCreator = isGroupCreator(group, state.me.id, cloudUser?.uid ?? state.me.uid);
   const dues = state.groups.flatMap((g) => pendingDues(g).map((d) => ({
     ...d, groupId: g.id, groupName: g.name,
@@ -414,7 +475,7 @@ export default function App() {
       return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
     })
     .reduce((s2, e) => s2 + (e.shares.find((sh) => sh.memberId === state.me.id)?.sharePaise ?? 0), 0), 0);
-  const groupMonthSpent = group.expenses
+  const groupMonthSpent = (group?.expenses ?? [])
     .filter((e) => {
       const d = new Date(e.createdAt);
       return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
@@ -757,7 +818,9 @@ export default function App() {
           <section className="card">
             <div className="row">
               <span className="eyebrow">YOUR SPENDING · {monthName}</span>
-              <button className="link-btn" onClick={() => openGroup(group.id, 'analytics')}>Open</button>
+              {group && (
+                <button className="link-btn" onClick={() => openGroup(group.id, 'analytics')}>Open</button>
+              )}
             </div>
             <h2 className="spending-amount">{formatINR(monthSpending)}</h2>
             <p className="muted">
@@ -858,7 +921,7 @@ export default function App() {
       )}
 
       {/* ---------- GROUP DETAIL ---------- */}
-      {tab === 'groups' && view === 'group' && (
+      {tab === 'groups' && view === 'group' && group && (
         <main>
           <div className="group-head">
             <button className="icon-btn" aria-label="Back" onClick={() => setView(null)}>←</button>
@@ -1047,7 +1110,7 @@ export default function App() {
       )}
 
       {/* ---------- ADD EXPENSE ---------- */}
-      {view === 'add' && (
+      {view === 'add' && group && (
         <>
           <button className="ghost" onClick={() => { setView('group'); setTab('groups'); }}>← {group.name}</button>
           <AddExpense
@@ -1063,7 +1126,7 @@ export default function App() {
       )}
 
       {/* ---------- SETTLE ---------- */}
-      {view === 'settle' && (
+      {view === 'settle' && group && (
         <main>
           <button className="ghost" onClick={() => { setTab('groups'); setView('group'); }}>← {group.name}</button>
           <section className="card">
@@ -1228,6 +1291,7 @@ export default function App() {
 
           <p className="eyebrow">DATA</p>
           <section className="card">
+            {group && (<>
             <label className="settings-row file-row">
               <span>⬆️ Import data<br />
                 <span className="muted small">Import expenses from a CSV file into "{group.name}"</span></span>
@@ -1247,6 +1311,7 @@ export default function App() {
               <span>📗 Export Excel (.xls)<br /><span className="muted small">Expenses, balances, rent ledger, food — opens in Excel/Sheets</span></span>
               <span>›</span>
             </button>
+            </>)}
             <button className="settings-row" onClick={exportBackup}>
               <span>💾 JSON Backup download<br /><span className="muted small">All your data in one file — keep it in Drive (a Drive-backup substitute)</span></span>
               <span>›</span>
@@ -1268,7 +1333,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.4.2</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.5.0</span></span><span>›</span>
             </button>
           </section>
 
@@ -1276,7 +1341,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.4.2</p>
+            <p className="muted">Split Expenses · Version 1.5.0</p>
             <p>A simple app for splitting expenses between roommates,
               friends and family — create a group, add expenses, see who
               pays whom and how much, and settle up with UPI.</p>
@@ -1304,11 +1369,11 @@ export default function App() {
               }
             }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="developer-credit">RoomMate 1.4.2 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
+          <p className="developer-credit">RoomMate 1.5.0 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 
-      {deleteModal && (
+      {deleteModal && group && (
         <div className="modal-backdrop" onClick={() => setDeleteModal(null)}>
           <section className="card modal" role="dialog" aria-modal="true"
             onClick={(e) => e.stopPropagation()}>
@@ -1402,32 +1467,10 @@ export default function App() {
       )}
 
       {helpModal && (
-        <div className="modal-backdrop" onClick={() => setHelpModal(null)}>
-          <section className={`card modal ${helpModal === 'terms' ? 'terms-modal' : ''}`}
-            role="dialog" aria-modal="true"
-            onClick={(e) => e.stopPropagation()}>
-            {helpModal === 'privacy' ? (
-              <>
-                <h3>🛡️ Privacy policy</h3>
-                <p>RoomMate does not sell your data, does not show ads,
-                  and has no analytics trackers. Without Google sign-in,
-                  your data stays only on your phone/browser. With sign-in,
-                  group data syncs to Firebase (Google, Mumbai region) and
-                  is visible only to that group's members — there is no
-                  public preview. A receipt photo is visible to all members
-                  of the group. UPI payments happen in your own UPI app —
-                  RoomMate never sees your PIN and never holds your money.
-                  Full details are in section 8 of the Terms of use.</p>
-              </>
-            ) : (
-              <TermsView />
-            )}
-            <button className="primary wide" onClick={() => setHelpModal(null)}>Got it</button>
-          </section>
-        </div>
+        <HelpModal kind={helpModal} onClose={() => setHelpModal(null)} />
       )}
 
-      {(tab === 'home' || tab === 'groups') && !view && (
+      {group && (tab === 'home' || tab === 'groups') && !view && (
         <button className="add-expense-fab" onClick={() => openAdd()}>＋ ADD EXPENSE</button>
       )}
 
@@ -1476,6 +1519,199 @@ function TermsView() {
   );
 }
 
+function HelpModal({ kind, onClose }) {
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <section className={`card modal ${kind === 'terms' ? 'terms-modal' : ''}`}
+        role="dialog" aria-modal="true"
+        onClick={(e) => e.stopPropagation()}>
+        {kind === 'privacy' ? (
+          <>
+            <h3>🛡️ Privacy policy</h3>
+            <p>RoomMate does not sell your data, does not show ads,
+              and has no analytics trackers. Without sign-in,
+              your data stays only on your phone/browser. With sign-in,
+              group data syncs to Firebase (Google, Mumbai region) and
+              is visible only to that group's members — there is no
+              public preview. A receipt photo is visible to all members
+              of the group. UPI payments happen in your own UPI app —
+              RoomMate never sees your PIN and never holds your money.
+              Full details are in section 8 of the Terms of use.</p>
+          </>
+        ) : (
+          <TermsView />
+        )}
+        <button className="primary wide" onClick={onClose}>Got it</button>
+      </section>
+    </div>
+  );
+}
+
+function GoogleG() {
+  return (
+    <svg className="google-g" viewBox="0 0 48 48" width="26" height="26" aria-hidden="true">
+      <path fill="#FFC107" d="M43.6 20.1H42V20H24v8h11.3C33.7 32.7 29.2 36 24 36c-6.6 0-12-5.4-12-12s5.4-12 12-12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 13 4 4 13 4 24s9 20 20 20 20-9 20-20c0-1.3-.1-2.6-.4-3.9z"/>
+      <path fill="#FF3D00" d="M6.3 14.7l6.6 4.8C14.7 15.1 19 12 24 12c3.1 0 5.8 1.2 8 3l5.7-5.7C34.3 6.1 29.3 4 24 4 16.3 4 9.7 8.3 6.3 14.7z"/>
+      <path fill="#4CAF50" d="M24 44c5.2 0 9.9-2 13.4-5.2l-6.2-5.2C29.2 35.1 26.7 36 24 36c-5.2 0-9.6-3.3-11.3-7.9l-6.5 5C9.5 39.6 16.2 44 24 44z"/>
+      <path fill="#1976D2" d="M43.6 20.1H42V20H24v8h11.3c-.8 2.2-2.2 4.2-4.1 5.6l6.2 5.2C36.9 39.2 44 34 44 24c0-1.3-.1-2.6-.4-3.9z"/>
+    </svg>
+  );
+}
+
+// Welcome / login screen — first launch and after sign-out.
+// Google, email+password, or continue without signing in (name only).
+function Welcome({ existingName, onGoogle, onEmail, onReset, onGuest, onHelp }) {
+  const [mode, setMode] = useState('main'); // main | email | guest
+  const [emailMode, setEmailMode] = useState('signin'); // signin | create
+  const [name, setName] = useState(existingName ?? '');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [busy, setBusy] = useState('');
+  const [msg, setMsg] = useState('');
+
+  const run = async (key, fn) => {
+    setBusy(key); setMsg('');
+    const err = await fn();
+    setBusy('');
+    if (err) setMsg(err);
+    return err;
+  };
+  const submitEmail = () => {
+    if (!email.trim() || password.length < 6) {
+      setMsg('Please enter your email and a password of at least 6 characters.');
+      return;
+    }
+    if (emailMode === 'create' && !name.trim()) {
+      setMsg('Please enter your name.');
+      return;
+    }
+    run('email', () => onEmail(emailMode, email, password, name));
+  };
+
+  return (
+    <div className="app welcome">
+      <div className="welcome-brand">
+        <img src={APP_ICON} alt="RoomMate app icon" width="56" height="56" />
+        <span>Room<strong>Mate</strong></span>
+      </div>
+
+      <h1 className="welcome-words">
+        <span>TRACK</span>
+        <span>SPLIT</span>
+        <span>SETTLE</span>
+      </h1>
+      <p className="welcome-subtitle">Your reliable expense splitter</p>
+
+      {mode === 'main' && (
+        <div className="welcome-actions">
+          <button className="welcome-google" disabled={Boolean(busy)}
+            onClick={() => run('google', onGoogle)}>
+            <span className="google-g-badge"><GoogleG /></span>
+            {busy === 'google' ? 'SIGNING IN…' : 'SIGN IN WITH GOOGLE'}
+          </button>
+          <button className="welcome-email" disabled={Boolean(busy)}
+            onClick={() => { setMode('email'); setMsg(''); }}>
+            <span className="welcome-mail-icon" aria-hidden="true">✉️</span>
+            SIGN IN WITH EMAIL
+          </button>
+          <button className="welcome-guest-link" disabled={Boolean(busy)}
+            onClick={() => { setMode('guest'); setMsg(''); }}>
+            Continue without signing in
+          </button>
+        </div>
+      )}
+
+      {mode === 'email' && (
+        <div className="welcome-form">
+          <div className="segmented">
+            <button className={emailMode === 'signin' ? 'active' : ''}
+              onClick={() => { setEmailMode('signin'); setMsg(''); }}>Sign in</button>
+            <button className={emailMode === 'create' ? 'active' : ''}
+              onClick={() => { setEmailMode('create'); setMsg(''); }}>Create account</button>
+          </div>
+          {emailMode === 'create' && (
+            <label>Your name
+              <input value={name} autoFocus autoComplete="name"
+                onChange={(e) => setName(e.target.value)} placeholder="Rocky" />
+            </label>
+          )}
+          <label>Email
+            <input type="email" value={email} autoComplete="email"
+              autoFocus={emailMode === 'signin'}
+              onChange={(e) => setEmail(e.target.value)} placeholder="you@example.com" />
+          </label>
+          <label>Password
+            <input type="password" value={password}
+              autoComplete={emailMode === 'create' ? 'new-password' : 'current-password'}
+              onChange={(e) => setPassword(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter') submitEmail(); }}
+              placeholder="At least 6 characters" />
+          </label>
+          <button className="primary wide" disabled={Boolean(busy)} onClick={submitEmail}>
+            {busy === 'email' ? 'Please wait…'
+              : emailMode === 'create' ? 'Create account' : 'Sign in'}
+          </button>
+          {emailMode === 'signin' && (
+            <button className="welcome-guest-link" disabled={Boolean(busy)}
+              onClick={async () => {
+                if (!email.trim()) {
+                  setMsg('Enter your email above first, then tap "Forgot password?".');
+                  return;
+                }
+                const err = await run('reset', () => onReset(email));
+                if (!err) setMsg('Password reset email sent — please check your inbox.');
+              }}>
+              {busy === 'reset' ? 'Sending…' : 'Forgot password?'}
+            </button>
+          )}
+          <button className="welcome-guest-link" disabled={Boolean(busy)}
+            onClick={() => { setMode('main'); setMsg(''); }}>
+            ← Back
+          </button>
+        </div>
+      )}
+
+      {mode === 'guest' && (
+        <div className="welcome-form">
+          <label>Your name
+            <input value={name} autoFocus autoComplete="name"
+              onChange={(e) => setName(e.target.value)}
+              onKeyDown={(e) => { if (e.key === 'Enter' && name.trim()) onGuest(name.trim()); }}
+              placeholder="Rocky" />
+          </label>
+          <p className="muted small">
+            Your data will stay on this phone. You can sign in later
+            from Settings for live sync on everyone's phone.
+          </p>
+          <button className="primary wide" disabled={!name.trim()}
+            onClick={() => onGuest(name.trim())}>
+            Continue
+          </button>
+          <button className="welcome-guest-link"
+            onClick={() => { setMode('main'); setMsg(''); }}>
+            ← Back
+          </button>
+        </div>
+      )}
+
+      {msg && <p className="welcome-msg" role="alert">{msg}</p>}
+
+      <footer className="welcome-footer">
+        <nav className="welcome-links">
+          <button onClick={() => onHelp('privacy')}>PRIVACY</button>
+          <span aria-hidden="true">·</span>
+          <button onClick={() => onHelp('terms')}>TERMS</button>
+          <span aria-hidden="true">·</span>
+          <a href="mailto:iamrocky899@gmail.com?subject=RoomMate%20support">CONTACT</a>
+        </nav>
+        <p className="developer-credit">
+          Developed by <strong>Rakibul Islam (Rocky)</strong>
+        </p>
+      </footer>
+    </div>
+  );
+}
+
 function Toggle({ on, onChange }) {
   return (
     <button type="button" role="switch" aria-checked={on}
@@ -1496,48 +1732,6 @@ function Celebration() {
       <h3>Everything is settled! 🎉</h3>
       <p className="muted">Nobody owes anything. The accounts are completely clear.</p>
     </section>
-  );
-}
-
-function Onboarding({ onDone }) {
-  const [myName, setMyName] = useState('');
-  const [myUpi, setMyUpi] = useState('');
-  const [groupName, setGroupName] = useState('');
-  const [groupType, setGroupType] = useState(GROUP_TYPES[0]);
-  const [friends, setFriends] = useState('');
-  const ready = myName.trim() && groupName.trim();
-  return (
-    <div className="app onboarding">
-      <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
-      <h1>RoomMate</h1>
-      <p className="muted">Split expenses, keep accounts clear. No ads, no limits.</p>
-      <label>Your name
-        <input value={myName} onChange={(e) => setMyName(e.target.value)} placeholder="Rocky" />
-      </label>
-      <label>Your UPI ID (optional)
-        <input value={myUpi} onChange={(e) => setMyUpi(e.target.value)} placeholder="rocky@okaxis" />
-      </label>
-      <label>Group name
-        <input value={groupName} onChange={(e) => setGroupName(e.target.value)} placeholder="Our Room" />
-      </label>
-      <label>Group type
-        <select value={groupType} onChange={(e) => setGroupType(e.target.value)}>
-          {GROUP_TYPES.map((tp) => <option key={tp}>{tp}</option>)}
-        </select>
-      </label>
-      <label>Friends' names (separate with commas; works even if they don't have the app)
-        <input value={friends} onChange={(e) => setFriends(e.target.value)} placeholder="Amit, Sana, Rahul" />
-      </label>
-      <button className="primary wide" disabled={!ready} onClick={() => onDone({
-        myName: myName.trim(), myUpi: myUpi.trim(), groupName: groupName.trim(), groupType,
-        friendNames: [...new Map(friends.split(',').map((f) => f.trim()).filter(Boolean)
-        .map((f) => [f.toLowerCase(), f])).values()],
-      })}>Create Group</button>
-      <p className="muted small">
-        Data is saved on this phone; sign in with Google in Settings for live sync on everyone's phone.
-      </p>
-      <p className="developer-credit">Developed by <strong>Rakibul Islam (Rocky)</strong></p>
-    </div>
   );
 }
 

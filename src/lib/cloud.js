@@ -15,6 +15,8 @@ import { initializeApp } from 'firebase/app';
 import {
   getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect,
   getRedirectResult, signOut, onAuthStateChanged,
+  signInWithEmailAndPassword, createUserWithEmailAndPassword,
+  sendPasswordResetEmail, updateProfile,
 } from 'firebase/auth';
 import {
   initializeFirestore, getFirestore, persistentLocalCache,
@@ -64,6 +66,29 @@ export async function signInGoogle() {
       throw err;
     }
   }
+}
+
+// Email + password sign-in. NOTE: the Email/Password provider must be
+// enabled in Firebase Console (Authentication -> Sign-in method);
+// until then Firebase throws auth/operation-not-allowed and the UI
+// shows a clear English message (see lib/authMessages.js).
+export async function signInEmail(email, password) {
+  ensure();
+  await signInWithEmailAndPassword(auth, email.trim(), password);
+}
+
+export async function createAccountEmail(email, password, name) {
+  ensure();
+  const cred = await createUserWithEmailAndPassword(auth, email.trim(), password);
+  if (name?.trim()) {
+    try { await updateProfile(cred.user, { displayName: name.trim() }); }
+    catch { /* name is cosmetic; account is created */ }
+  }
+}
+
+export async function resetPasswordEmail(email) {
+  ensure();
+  await sendPasswordResetEmail(auth, email.trim());
 }
 
 export async function signOutCloud() {
