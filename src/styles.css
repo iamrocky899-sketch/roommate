@@ -99,6 +99,50 @@ a { color: var(--accent-text); }
 }
 .big-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 20px 0; }
 button.big { padding: 20px 12px; font-size: 17px; border-radius: 20px; }
+
+/* Empty Home (signed in, no groups yet): two big centred options */
+.empty-home {
+  min-height: calc(100dvh - 240px);
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  text-align: center; padding: 24px 4px;
+}
+.empty-home .eyebrow { margin: 0 0 10px; }
+.empty-home-title { font-size: 36px; margin: 0 0 10px; letter-spacing: -0.02em; }
+.empty-home-sub { font-size: 16px; line-height: 1.5; margin: 0 0 34px; max-width: 380px; }
+.empty-home-actions {
+  display: flex; flex-direction: column; gap: 18px; width: 100%; max-width: 440px;
+}
+.empty-home-btn {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  width: 100%; min-height: 118px; padding: 24px 20px;
+  border-radius: 28px; font-family: inherit; cursor: pointer;
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+.empty-home-btn:active { transform: scale(0.985); }
+.empty-home-btn.create {
+  border: none; color: #fff;
+  background: linear-gradient(120deg, var(--accent), var(--accent-2));
+  box-shadow: 0 16px 38px rgba(37, 99, 235, 0.45);
+}
+.empty-home-btn.join {
+  background: var(--card); color: var(--text);
+  border: 2px solid var(--border);
+}
+.empty-home-btn.personal {
+  background: var(--card); color: var(--text);
+  border: 2px dashed var(--accent-3);
+}
+.empty-home-btn.personal .empty-home-label { color: var(--accent-text); }
+.personal-card {
+  display: flex; justify-content: space-between; align-items: center; gap: 14px;
+  width: 100%; text-align: left; font-family: inherit; cursor: pointer; color: var(--text);
+  border: 2px dashed var(--accent-3);
+}
+.personal-card-main { display: flex; flex-direction: column; gap: 3px; font-size: 17px; }
+.personal-card-amount { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; font-size: 19px; }
+.empty-home-icon { font-size: 30px; line-height: 1; font-weight: 800; }
+.empty-home-label { font-size: 25px; font-weight: 800; letter-spacing: 0.05em; }
+.empty-home-hint { font-size: 14px; opacity: 0.85; }
 .spending-amount { font-size: 40px; margin: 4px 0; }
 .link-btn {
   background: none; border: none; color: var(--accent-text);

@@ -152,3 +152,73 @@ test('creator tracking: new, legacy migration, delete blockers', async () => {
   });
   assert.deepEqual(membersBlockingDelete(solo), []);
 });
+
+test('personal expenses never mix with group totals/standings/spending/dues', async () => {
+  const { homeTotals, sharedGroupsOf, personalGroupOf, canAddMembers, isPersonalGroup } =
+    await import('./household.js');
+  const now = new Date(2026, 11, 13); // 13 Dec 2026
+  const at = new Date(2026, 11, 5).getTime();
+  const shared = normalizeGroup({
+    id: 'g1', name: 'Our Room', type: 'Flat', code: 'ABC123',
+    members: [{ id: 'a', name: 'Rocky' }, { id: 'b', name: 'Amit' }],
+    expenses: [{
+      id: 'e1', desc: 'Dinner', category: 'Khana', payerId: 'a', amountPaise: 100000,
+      splitType: 'equal', shares: [{ memberId: 'a', sharePaise: 50000 }, { memberId: 'b', sharePaise: 50000 }],
+      comments: [], createdAt: at,
+    }],
+    settlements: [],
+    household: { rent: [{ id: 'r1', memberId: 'b', period: '2026-12', amountPaise: 500000, paidPaise: 0, dueDay: 5 }],
+      food: { mode: 'fixed', dailyPaise: 0, period: '', days: {}, contributions: [] }, grocery: [] },
+  }, 'a');
+  const personal = normalizeGroup({
+    id: 'p1', name: 'Personal Expenses', type: 'Personal', personal: true, code: 'XYZ999',
+    members: [{ id: 'a', name: 'Rocky' }],
+    expenses: [{
+      id: 'pe1', desc: 'Shoes', category: 'Other', payerId: 'a', amountPaise: 250000,
+      splitType: 'equal', shares: [{ memberId: 'a', sharePaise: 250000 }],
+      comments: [], createdAt: at,
+    }],
+    settlements: [],
+    household: { rent: [{ id: 'pr1', memberId: 'a', period: '2026-12', amountPaise: 900000, paidPaise: 0, dueDay: 5 }],
+      food: { mode: 'fixed', dailyPaise: 0, period: '', days: {}, contributions: [] }, grocery: [] },
+  }, 'a');
+
+  assert.equal(isPersonalGroup(personal), true);
+  assert.equal(canAddMembers(personal), false); // members can never be added
+  assert.equal(canAddMembers(shared), true);
+  assert.deepEqual(sharedGroupsOf([shared, personal]).map((g) => g.id), ['g1']);
+  assert.equal(personalGroupOf([shared, personal]).id, 'p1');
+
+  const totals = homeTotals([shared, personal], 'a', now);
+  assert.equal(totals.sharedCount, 1);
+  assert.equal(totals.totalBalance, 50000); // Amit owes Rocky half of dinner; personal ₹2,500 excluded
+  assert.equal(totals.monthSpending, 50000); // only Rocky's group share
+  assert.equal(totals.personalMonthSpent, 250000); // reported separately
+  assert.equal(totals.standings.length, 1);
+  assert.equal(totals.standings[0].groupId, 'g1');
+  assert.ok(totals.dues.every((d) => d.groupId === 'g1')); // personal rent due excluded
+
+  // Personal-only user: group totals are zero, personal tracked separately.
+  const solo = homeTotals([personal], 'a', now);
+  assert.equal(solo.sharedCount, 0);
+  assert.equal(solo.totalBalance, 0);
+  assert.equal(solo.monthSpending, 0);
+  assert.deepEqual(solo.standings, []);
+  assert.equal(solo.personalMonthSpent, 250000);
+});
+
+test('backup labels personal expenses as a separate section', () => {
+  const state = {
+    me: { id: 'a', name: 'Rocky' }, lang: 'english', activeGroupId: 'p1',
+    groups: [
+      { id: 'p1', name: 'Personal Expenses', type: 'Personal', personal: true,
+        members: [{ id: 'a', name: 'Rocky' }], expenses: [], settlements: [] },
+      group(),
+    ],
+  };
+  const parsed = JSON.parse(makeBackup(state));
+  assert.match(parsed.sections.personalExpenses, /Separate personal ledger/);
+  assert.deepEqual(parsed.sections.groups, ['Our Room']); // personal not listed as a group
+  const restored = parseBackup(makeBackup(state));
+  assert.equal(restored.groups.find((g) => g.id === 'p1').personal, true);
+});

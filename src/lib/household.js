@@ -1,6 +1,6 @@
 // RoomMate household logic — rent ledger, food contributions,
 // grocery list. Pure functions, integer paise, unit-tested.
-import { splitEqual, formatINR } from './money.js';
+import { splitEqual, formatINR, computeBalances, simplifyDebts } from './money.js';
 
 export function emptyHousehold() {
   return {
@@ -65,6 +65,47 @@ export function normalizeGroup(g, fallbackAdminId) {
           .filter((a) => a && isValidPeriod(a.period)),
       },
     },
+  };
+}
+
+
+// --- Personal Expenses separation -------------------------------------
+// Personal Expenses are a separate solo ledger. They NEVER mix with
+// group accounts: not in total balance, standings, monthly group
+// spending or pending dues, and members can never be added to them.
+export const isPersonalGroup = (g) => Boolean(g?.personal);
+export const sharedGroupsOf = (groups) => (groups ?? []).filter((g) => !isPersonalGroup(g));
+export const personalGroupOf = (groups) => (groups ?? []).find(isPersonalGroup) ?? null;
+export const canAddMembers = (g) => !isPersonalGroup(g);
+
+export function monthSpentPaise(g, now = new Date()) {
+  return (g?.expenses ?? [])
+    .filter((e) => {
+      const d = new Date(e.createdAt);
+      return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
+    })
+    .reduce((sum, e) => sum + e.amountPaise, 0);
+}
+
+// Home totals across SHARED groups only; personal reported separately.
+export function homeTotals(groups, meId, now = new Date()) {
+  const shared = sharedGroupsOf(groups);
+  const personal = personalGroupOf(groups);
+  const balancesOf = (g) => computeBalances(g.members.map((m) => m.id), g.expenses, g.settlements);
+  return {
+    sharedCount: shared.length,
+    totalBalance: shared.reduce((sum, g) => sum + (balancesOf(g)[meId] ?? 0), 0),
+    monthSpending: shared.reduce((sum, g) => sum + (g.expenses ?? [])
+      .filter((e) => {
+        const d = new Date(e.createdAt);
+        return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
+      })
+      .reduce((s2, e) => s2 + (e.shares.find((sh) => sh.memberId === meId)?.sharePaise ?? 0), 0), 0),
+    standings: shared.flatMap((g) => simplifyDebts(balancesOf(g))
+      .map((p) => ({ ...p, groupId: g.id, groupName: g.name }))),
+    dues: shared.flatMap((g) => pendingDues(g).map((d) => ({ ...d, groupId: g.id, groupName: g.name }))),
+    personalMonthSpent: personal ? monthSpentPaise(personal, now) : 0,
+    hasPersonal: Boolean(personal),
   };
 }
 
@@ -249,7 +290,13 @@ export function groupToExcelHtml(group, balances, nameOf, formatINR) {
 // JSON backup (Drive-backup substitute): full state export/import.
 export function makeBackup(state) {
   return JSON.stringify({
-    app: 'roommate', version: 2, exportedAt: new Date().toISOString(), state,
+    app: 'roommate', version: 2, exportedAt: new Date().toISOString(),
+    // Personal Expenses are a separate ledger, never mixed with groups.
+    sections: {
+      personalExpenses: 'Separate personal ledger (only the owner, never mixed with group accounts)',
+      groups: (state.groups ?? []).filter((g) => !g.personal).map((g) => g.name),
+    },
+    state,
   }, null, 2);
 }
 

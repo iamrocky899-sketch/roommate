@@ -50,7 +50,7 @@ MIT — free to use, modify and share. Just keep the license notice.
 
 ---
 
-## What is built so far (v1.5.0)
+## What is built so far (v1.5.1)
 
 - Welcome/login opening screen (TRACK · SPLIT · SETTLE): sign in with Google or email+password, or continue without signing in; straight to Home after sign-in, Create/Join Group from Home. Email/password sign-in needs the Email/Password provider enabled in Firebase Console (Authentication -> Sign-in method).
 

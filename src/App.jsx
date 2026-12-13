@@ -10,7 +10,8 @@ import {
   whatsappReminderUrl, groupToExcelHtml, makeBackup, parseBackup,
   isGroupCreator, membersBlockingDelete, categoryLabel, memberName,
   applyRecurringToGroup, archiveFoodPeriod, memberRemovalBlockers,
-  buildActivityEvents, groupToPdfHtml,
+  buildActivityEvents, groupToPdfHtml, isPersonalGroup, sharedGroupsOf,
+  personalGroupOf, canAddMembers, monthSpentPaise, homeTotals,
 } from './lib/household.js';
 import { makeT } from './lib/i18n.js';
 import { TERMS_META, TERMS_SUMMARY, TERMS_SECTIONS } from './lib/terms.js';
@@ -43,14 +44,14 @@ const CATEGORIES = [
   { id: 'Rent', label: 'Rent' }, { id: 'Bijli', label: 'Electricity' },
   { id: 'Travel', label: 'Travel' }, { id: 'Other', label: 'Other' },
 ];
-const GROUP_TYPES = ['Flat / Roommates', 'Trip', 'Couple', 'Family', 'Office', 'Other'];
+const GROUP_TYPES = ['Flat / Roommates', 'Trip', 'Couple', 'Family', 'Office', 'Personal', 'Other'];
 
 const uid = () => Math.random().toString(36).slice(2, 10);
 const monthKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 
-function emptyGroup({ name, type, members }) {
+function emptyGroup({ name, type, members, personal = false }) {
   return {
-    id: uid(), name, type, code: inviteCode(), members,
+    id: uid(), name, type, personal, code: inviteCode(), members,
     adminId: members[0]?.id ?? null,
     creatorId: members[0]?.id ?? null,
     creatorUid: members[0]?.uid ?? null,
@@ -456,37 +457,38 @@ export default function App() {
   const nameOf = (id) => memberName(group, id);
   const upiOf = (id) => group?.members.find((m) => m.id === id)?.upiId ?? '';
   const myBalance = balances[state.me.id] ?? 0;
-  const allSettled = payments.length === 0 && (group?.expenses.length ?? 0) > 0;
+  const isSolo = (group?.members.length ?? 0) <= 1;
+  const isPersonal = isPersonalGroup(group);
+  const allSettled = !isSolo && payments.length === 0 && (group?.expenses.length ?? 0) > 0;
   const isAdmin = group?.adminId === state.me.id;
   const isCreator = isGroupCreator(group, state.me.id, cloudUser?.uid ?? state.me.uid);
-  const dues = state.groups.flatMap((g) => pendingDues(g).map((d) => ({
-    ...d, groupId: g.id, groupName: g.name,
-    memberName: g.members.find((m) => m.id === d.memberId)?.name ?? '—',
-  })));
-
-  // Across all groups (Home)
-  const totalBalance = state.groups.reduce(
-    (sum, g) => sum + (groupBalances(g)[state.me.id] ?? 0), 0);
+  // Personal Expenses are ALWAYS separate: never mixed into group
+  // totals, standings, spending or dues (tested in household.test.js).
+  const sharedGroups = sharedGroupsOf(state.groups);
+  const personalGroup = personalGroupOf(state.groups);
   const now = new Date();
   const monthName = now.toLocaleDateString('en-IN', { month: 'long' }).toUpperCase();
-  const monthSpending = state.groups.reduce((sum, g) => sum + g.expenses
-    .filter((e) => {
-      const d = new Date(e.createdAt);
-      return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
-    })
-    .reduce((s2, e) => s2 + (e.shares.find((sh) => sh.memberId === state.me.id)?.sharePaise ?? 0), 0), 0);
-  const groupMonthSpent = (group?.expenses ?? [])
-    .filter((e) => {
-      const d = new Date(e.createdAt);
-      return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
-    })
-    .reduce((s2, e) => s2 + e.amountPaise, 0);
-  const standings = state.groups.flatMap((g) => {
-    const nm = (id) => memberName(g, id);
-    return simplifyDebts(groupBalances(g)).map((p) => ({
-      ...p, groupId: g.id, groupName: g.name, fromName: nm(p.fromId), toName: nm(p.toId),
-    }));
+  const totals = homeTotals(state.groups, state.me.id, now);
+  const { totalBalance, monthSpending, personalMonthSpent } = totals;
+  const dues = totals.dues.map((d) => ({
+    ...d,
+    memberName: sharedGroups.find((g) => g.id === d.groupId)
+      ?.members.find((m) => m.id === d.memberId)?.name ?? '—',
+  }));
+  const groupMonthSpent = monthSpentPaise(group, now);
+  const standings = totals.standings.map((p) => {
+    const g = sharedGroups.find((x) => x.id === p.groupId);
+    return { ...p, fromName: memberName(g, p.fromId), toName: memberName(g, p.toId) };
   });
+  const openPersonal = () => {
+    if (personalGroup) { openGroup(personalGroup.id); return; }
+    const g = emptyGroup({
+      name: 'Personal Expenses', type: 'Personal',
+      members: [{ ...state.me }], personal: true,
+    });
+    setState((st) => ({ ...st, groups: [...st.groups, g], activeGroupId: g.id }));
+    setTab('groups'); setView('group'); setGroupSeg('expenses');
+  };
 
   const openGroup = (id, seg = 'expenses') => {
     setState((s) => ({ ...s, activeGroupId: id }));
@@ -544,7 +546,7 @@ export default function App() {
     const blob = new Blob([expensesToCsv(g.expenses, nm)], { type: 'text/csv' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = `roommate-${g.name.toLowerCase().replace(/\s+/g, '-')}.csv`;
+    a.download = `roommate-${g.personal ? 'personal-expenses-separate' : g.name.toLowerCase().replace(/\s+/g, '-')}.csv`;
     a.click();
     URL.revokeObjectURL(a.href);
   };
@@ -629,7 +631,7 @@ export default function App() {
   const exportExcel = (g = group) => {
     const nm = (id) => memberName(g, id);
     download(groupToExcelHtml(g, groupBalances(g), nm, formatINR),
-      `roommate-${g.name.toLowerCase().replace(/\s+/g, '-')}.xls`, 'application/vnd.ms-excel');
+      `roommate-${g.personal ? 'personal-expenses-separate' : g.name.toLowerCase().replace(/\s+/g, '-')}.xls`, 'application/vnd.ms-excel');
   };
   const exportBackup = () => download(makeBackup(state),
     `roommate-backup-${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
@@ -801,14 +803,43 @@ export default function App() {
       )}
 
       {/* ---------- HOME ---------- */}
-      {tab === 'home' && !view && (
+      {tab === 'home' && !view && sharedGroups.length === 0 && (
+        <main className="empty-home">
+          <p className="eyebrow">WELCOME{state.me?.name ? `, ${state.me.name.split(' ')[0].toUpperCase()}` : ''}</p>
+          <h1 className="empty-home-title">Start your first group</h1>
+          <p className="muted empty-home-sub">
+            Create a group for your room, flat or trip, join one with an invite code — or track your own personal expenses.
+          </p>
+          <div className="empty-home-actions">
+            <button className="empty-home-btn create" onClick={() => setShowNewGroup(true)}>
+              <span className="empty-home-icon" aria-hidden="true">＋</span>
+              <span className="empty-home-label">CREATE GROUP</span>
+              <span className="empty-home-hint">Start a new group and invite your friends</span>
+            </button>
+            <button className="empty-home-btn join" onClick={() => setShowJoin(true)}>
+              <span className="empty-home-icon" aria-hidden="true">👥</span>
+              <span className="empty-home-label">JOIN GROUP</span>
+              <span className="empty-home-hint">Enter an invite code from a friend</span>
+            </button>
+            <button className="empty-home-btn personal" onClick={openPersonal}>
+              <span className="empty-home-icon" aria-hidden="true">🧾</span>
+              <span className="empty-home-label">PERSONAL EXPENSES</span>
+              <span className="empty-home-hint">{personalGroup
+                ? `Your separate ledger · ${formatINR(personalMonthSpent)} spent this month`
+                : 'Living alone? Track only your own expenses'}</span>
+            </button>
+          </div>
+        </main>
+      )}
+
+      {tab === 'home' && !view && sharedGroups.length > 0 && (
         <main>
           <p className="eyebrow">TOTAL BALANCE</p>
           <h1 className={`total-balance ${totalBalance >= 0 ? 'pos' : 'neg'}`}>
             {totalBalance >= 0 ? '+' : '−'}{formatINR(Math.abs(totalBalance))} <span className="trend">↗</span>
           </h1>
           <p className="muted">{totalBalance >= 0 ? t('youReceive') : t('youPay')} · across all groups</p>
-          <span className="pill-badge">✨ {state.groups.length} Active Group{state.groups.length === 1 ? '' : 's'}</span>
+          <span className="pill-badge">✨ {sharedGroups.length} Active Group{sharedGroups.length === 1 ? '' : 's'}</span>
 
           <div className="big-actions">
             <button className="primary big" onClick={() => setShowNewGroup(true)}>＋ Create Group</button>
@@ -825,10 +856,21 @@ export default function App() {
             <h2 className="spending-amount">{formatINR(monthSpending)}</h2>
             <p className="muted">
               {monthSpending > 0
-                ? 'Your share this month, across all groups.'
+                ? 'Your share this month, across all groups (personal expenses not included).'
                 : 'Nothing added yet this month.'}
             </p>
           </section>
+
+          <button className="card personal-card" onClick={openPersonal}>
+            <span className="personal-card-main">
+              <strong>🧾 Personal Expenses</strong>
+              <span className="muted">Your separate ledger — never mixed with group accounts.</span>
+            </span>
+            <span className="personal-card-amount">
+              <strong>{formatINR(personalMonthSpent)}</strong>
+              <span className="muted small">spent this month ›</span>
+            </span>
+          </button>
 
           {notifPerm !== 'granted' && !settings.notifDismissed && (
             <section className="card">
@@ -896,7 +938,7 @@ export default function App() {
         <main>
           <h1 className="page-title">Groups</h1>
           <p className="muted">Every group's accounts — separate, clear and simple.</p>
-          {state.groups.map((g) => {
+          {sharedGroups.map((g) => {
             const bal = groupBalances(g)[state.me.id] ?? 0;
             return (
               <button key={g.id} className="card group-card" onClick={() => openGroup(g.id)}>
@@ -917,6 +959,21 @@ export default function App() {
           })}
           <button className="primary wide" onClick={() => setShowNewGroup(true)}>＋ Create Group</button>
           <button className="ghost wide" onClick={() => setShowJoin(true)}>👥 Join Group (invite code)</button>
+
+          <h2 className="section-title">Personal</h2>
+          <p className="muted">Always separate — personal expenses never mix with any group.</p>
+          <button className="card personal-card" onClick={openPersonal}>
+            <span className="personal-card-main">
+              <strong>🧾 Personal Expenses</strong>
+              <span className="muted">{personalGroup
+                ? `${personalGroup.expenses.length} expenses · only you`
+                : 'Track only your own expenses'}</span>
+            </span>
+            <span className="personal-card-amount">
+              <strong>{formatINR(personalMonthSpent)}</strong>
+              <span className="muted small">spent this month ›</span>
+            </span>
+          </button>
         </main>
       )}
 
@@ -931,12 +988,12 @@ export default function App() {
               <button className="icon-btn" aria-label="Group menu" onClick={() => setMenuOpen((v) => !v)}>⋮</button>
               {menuOpen && (
                 <span className="menu">
-                  <button onClick={() => { setShowInviteQr((v) => !v); setMenuOpen(false); }}>📷 Invite QR / Code</button>
-                  <button onClick={() => {
+                  {!isPersonal && <button onClick={() => { setShowInviteQr((v) => !v); setMenuOpen(false); }}>📷 Invite QR / Code</button>}
+                  {!isPersonal && <button onClick={() => {
                     setMenuOpen(false);
                     const text = `Join my RoomMate group "${group.name}", code: ${group.code}`;
                     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
-                  }}>💬 Send invite on WhatsApp</button>
+                  }}>💬 Send invite on WhatsApp</button>}
                   <button onClick={() => { setMenuOpen(false); goTab('settings'); }}>ℹ️ About App</button>
                   {isCreator && <button onClick={requestDeleteGroup}>🗑️ Delete group</button>}
                 </span>
@@ -947,12 +1004,17 @@ export default function App() {
           <section className="card spent-card">
             <p className="eyebrow">SPENT THIS MONTH</p>
             <h2 className="spending-amount">{formatINR(groupMonthSpent)}</h2>
-            <p className="muted">
-              {group.type} · {t('inviteCode')} <strong>{group.code}</strong> · 👑 Admin: {nameOf(group.adminId)}{isAdmin ? ' (you)' : ''} · 🏠 Creator: {nameOf(group.creatorId)}{isCreator ? ' (you)' : ''} · your balance{' '}
-              <strong className={myBalance >= 0 ? 'pos' : 'neg'}>
-                {myBalance >= 0 ? '+' : '−'}{formatINR(Math.abs(myBalance))}
-              </strong>
-            </p>
+            {isPersonal ? (
+              <p className="muted">🧾 Personal ledger · only you · no splitting, no settling.
+                It always stays separate — if a roommate comes, create a group separately.</p>
+            ) : (
+              <p className="muted">
+                {group.type} · {t('inviteCode')} <strong>{group.code}</strong> · 👑 Admin: {nameOf(group.adminId)}{isAdmin ? ' (you)' : ''} · 🏠 Creator: {nameOf(group.creatorId)}{isCreator ? ' (you)' : ''} · your balance{' '}
+                <strong className={myBalance >= 0 ? 'pos' : 'neg'}>
+                  {myBalance >= 0 ? '+' : '−'}{formatINR(Math.abs(myBalance))}
+                </strong>
+              </p>
+            )}
             <div className="avatar-row">
               {group.members.map((m) => (
                 <span key={m.id} className="avatar-with-name">
@@ -960,8 +1022,10 @@ export default function App() {
                   <span className="small muted">{m.name}</span>
                 </span>
               ))}
-              <button className="avatar add-person" aria-label="Add person"
-                onClick={() => document.getElementById('add-member-input')?.focus()}>👤＋</button>
+              {!isPersonal && (
+                <button className="avatar add-person" aria-label="Add person"
+                  onClick={() => document.getElementById('add-member-input')?.focus()}>👤＋</button>
+              )}
             </div>
           </section>
 
@@ -978,7 +1042,7 @@ export default function App() {
           {allSettled && <Celebration />}
 
           <div className="segmented" role="tablist">
-            {[['expenses', 'Expenses'], ['ghar', 'Household 🏠'], ['analytics', 'Analytics'], ['trip', 'Trip 🎡']].map(([seg, label]) => (
+            {[['expenses', 'Expenses'], ['ghar', 'Household 🏠'], ['analytics', 'Analytics'], ...(isPersonal ? [] : [['trip', 'Trip 🎡']])].map(([seg, label]) => (
               <button key={seg} role="tab" aria-selected={groupSeg === seg}
                 className={groupSeg === seg ? 'active' : ''} onClick={() => setGroupSeg(seg)}>{label}</button>
             ))}
@@ -989,10 +1053,14 @@ export default function App() {
               {group.members.length <= 1 && (
                 <section className="card dashed-card">
                   <span>👤</span>
-                  <span><strong>It's just you in this group</strong><br />
-                    <span className="muted">Add friends when you want to split.</span></span>
-                  <button className="link-btn"
-                    onClick={() => document.getElementById('add-member-input')?.focus()}>Add people</button>
+                  <span><strong>{isPersonal ? 'Your personal ledger' : "It's just you in this group"}</strong><br />
+                    <span className="muted">{isPersonal
+                      ? 'Add your own expenses here. This ledger always stays separate from groups.'
+                      : 'Add friends when you want to split.'}</span></span>
+                  {isPersonal
+                    ? <button className="link-btn" onClick={() => setShowNewGroup(true)}>Create a group</button>
+                    : <button className="link-btn"
+                        onClick={() => document.getElementById('add-member-input')?.focus()}>Add people</button>}
                 </section>
               )}
 
@@ -1000,7 +1068,7 @@ export default function App() {
                 <section className="card empty-state">
                   <div className="empty-icon">🧾</div>
                   <h3>The ledger is clean</h3>
-                  <p className="muted">Add the first expense, then see who pays whom and how much.</p>
+                  <p className="muted">{isSolo ? 'Add your first expense and track where your money goes.' : 'Add the first expense, then see who pays whom and how much.'}</p>
                   <button className="primary big" onClick={() => openAdd()}>Add first expense</button>
                   <div className="quick-start">
                     <span className="muted">Quick start:</span>
@@ -1020,6 +1088,7 @@ export default function App() {
                 </section>
               )}
 
+              {!isSolo && (
               <section className="card">
                 <h3>{t('whoPaysWhom')}</h3>
                 {payments.length === 0 ? <p className="muted">{t('allSettled')}</p> :
@@ -1033,13 +1102,16 @@ export default function App() {
                   <button className="primary wide" onClick={() => setView('settle')}>{t('settleNow')}</button>
                 )}
               </section>
+              )}
 
               <Recurring key={group.id} group={group} nameOf={nameOf} meId={state.me.id} t={t} updateGroup={updateGroup} />
 
+              {!isPersonal && (
               <Members
                 group={group} meId={state.me.id} balances={balances} t={t}
                 isAdmin={isAdmin || isCreator} onRemove={removeMember}
                 onAdd={(name) => {
+                    if (!canAddMembers(group)) return; // personal stays solo, always
                     const id = uid();
                     updateGroup((g) => ({
                       ...g,
@@ -1054,6 +1126,7 @@ export default function App() {
                   ...g, members: g.members.map((m) => (m.id === id ? { ...m, upiId } : m)),
                 }))}
               />
+              )}
             </>
           )}
 
@@ -1083,8 +1156,11 @@ export default function App() {
                     <span>{categoryLabel(c.category)}</span><strong>{formatINR(c.totalPaise)}</strong>
                   </div>
                 ))}
-              <h3 style={{ marginTop: 20 }}>Member balances</h3>
-              {group.members.map((m) => (
+              <div className="row">
+                <span>Spent this month</span><strong>{formatINR(groupMonthSpent)}</strong>
+              </div>
+              {!isSolo && <h3 style={{ marginTop: 20 }}>Member balances</h3>}
+              {!isSolo && group.members.map((m) => (
                 <div className="row" key={m.id}>
                   <span><Avatar name={m.name} size={28} /> {m.name}</span>
                   <strong className={(balances[m.id] ?? 0) >= 0 ? 'pos' : 'neg'}>
@@ -1333,7 +1409,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.5.0</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.5.1</span></span><span>›</span>
             </button>
           </section>
 
@@ -1341,7 +1417,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.5.0</p>
+            <p className="muted">Split Expenses · Version 1.5.1</p>
             <p>A simple app for splitting expenses between roommates,
               friends and family — create a group, add expenses, see who
               pays whom and how much, and settle up with UPI.</p>
@@ -1369,7 +1445,7 @@ export default function App() {
               }
             }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="developer-credit">RoomMate 1.5.0 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
+          <p className="developer-credit">RoomMate 1.5.1 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 
@@ -1933,6 +2009,7 @@ async function compressReceipt(file) {
 }
 
 function AddExpense({ members, meId, t, onSave, prefill }) {
+  const solo = members.length <= 1;
   const [amount, setAmount] = useState('');
   const [desc, setDesc] = useState(prefill?.desc ?? '');
   const [category, setCategory] = useState(prefill?.category ?? CATEGORIES[0].id);
@@ -2022,20 +2099,24 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
             <button key={c.id} className={category === c.id ? 'chip active' : 'chip'} onClick={() => setCategory(c.id)}>{c.label}</button>
           ))}
         </div>
-        <label>{t('whoPaid')}
-          <select value={payerId} onChange={(e) => setPayerId(e.target.value)}>
-            {members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-          </select>
-        </label>
+        {!solo && (
+          <>
+            <label>{t('whoPaid')}
+              <select value={payerId} onChange={(e) => setPayerId(e.target.value)}>
+                {members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
+              </select>
+            </label>
 
-        <p className="muted">{t('howSplit')}</p>
-        <div className="chips">
-          {[['equal', 'Equal'], ['exact', 'Exact ₹'], ['percent', 'Percentage %'],
-            ['items', 'Item-by-item 🧾'], ['treat', 'My Treat 🎉']].map(([type, label]) => (
-            <button key={type} className={splitType === type ? 'chip active' : 'chip'}
-              onClick={() => setSplitType(type)}>{label}</button>
-          ))}
-        </div>
+            <p className="muted">{t('howSplit')}</p>
+            <div className="chips">
+              {[['equal', 'Equal'], ['exact', 'Exact ₹'], ['percent', 'Percentage %'],
+                ['items', 'Item-by-item 🧾'], ['treat', 'My Treat 🎉']].map(([type, label]) => (
+                <button key={type} className={splitType === type ? 'chip active' : 'chip'}
+                  onClick={() => setSplitType(type)}>{label}</button>
+              ))}
+            </div>
+          </>
+        )}
 
         {splitType === 'treat' && <p className="muted">{t('treatNote')}</p>}
 
@@ -2076,7 +2157,7 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
           </div>
         )}
 
-        {splitType !== 'treat' && splitType !== 'items' && (
+        {!solo && splitType !== 'treat' && splitType !== 'items' && (
           <>
             <p className="muted">{t('whoShares')}</p>
             <div className="chips">
@@ -2104,7 +2185,7 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
         {receipt && <img className="receipt-thumb" src={receipt} alt="Receipt" />}
         {receiptMsg && <p className="muted small">{receiptMsg}</p>}
         {splitError && amountPaise > 0 && <p className="neg">{splitError}</p>}
-        {ready && splitType === 'equal' && (
+        {ready && !solo && splitType === 'equal' && (
           <p className="muted">Each person's share: {formatINR(Math.round(amountPaise / participants.length))}</p>
         )}
         <button className="primary wide" disabled={!ready} onClick={() => onSave({
