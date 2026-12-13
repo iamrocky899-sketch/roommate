@@ -3,13 +3,13 @@
     "appName": "RoomMate",
     "plugins": {
         "GoogleAuth": {
-            "androidClientId": "REPLACE_WITH_WEB_CLIENT_ID.apps.googleusercontent.com",
+            "androidClientId": "540372308243-qf2qcbdujlgn22ck39r4b3ohvvrpk5i6.apps.googleusercontent.com",
             "forceCodeForRefreshToken": false,
             "scopes": [
                 "profile",
                 "email"
             ],
-            "serverClientId": "REPLACE_WITH_WEB_CLIENT_ID.apps.googleusercontent.com"
+            "serverClientId": "540372308243-qf2qcbdujlgn22ck39r4b3ohvvrpk5i6.apps.googleusercontent.com"
         }
     },
     "webDir": "dist"

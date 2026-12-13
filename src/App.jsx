@@ -18,7 +18,7 @@ import { TERMS_META, TERMS_SUMMARY, TERMS_SECTIONS } from './lib/terms.js';
 import { APP_ICON } from './lib/icon.js';
 import { authErrorMessage } from './lib/authMessages.js';
 import { makeAccountBackup, mergeAccountBackup, isEmptyState } from './lib/backup.js';
-const APP_VERSION = '1.8.0';
+const APP_VERSION = '1.8.1';
 import QRCode from 'qrcode';
 import {
   mergeReceiptsIntoGroup, pendingReceipts, dataUrlBytes, RECEIPT_TARGET_BYTES,
@@ -1755,7 +1755,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.8.0</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.8.1</span></span><span>›</span>
             </button>
           </section>
 
@@ -1763,7 +1763,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.8.0</p>
+            <p className="muted">Split Expenses · Version 1.8.1</p>
             <p>A simple app for splitting expenses between roommates,
               friends and family — create a group, add expenses, see who
               pays whom and how much, and settle up with UPI.</p>
@@ -1791,7 +1791,7 @@ export default function App() {
               }
             }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="developer-credit">RoomMate 1.8.0 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
+          <p className="developer-credit">RoomMate 1.8.1 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 

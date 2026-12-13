@@ -189,7 +189,7 @@ your own account can read or write your backup (enforced in
   Google Drive permission from the user; the account cloud backup
   above covers automatic restore without it.
 
-## 🔑 Native Google Sign-In (Android app, v1.8.0)
+## 🔑 Native Google Sign-In (Android app, v1.8.1)
 
 Google blocks OAuth inside a WebView, so in the APK the
 **SIGN IN WITH GOOGLE** button uses the phone's real Google account
@@ -197,7 +197,7 @@ picker (`@codetrix-studio/capacitor-google-auth`) and then signs into
 Firebase with the ID token — same Firebase uid as web sign-in, so
 sync and backup work unchanged. The web version keeps the popup flow.
 
-One-time Firebase Console setup (project `roommate-98e3a`):
+Firebase Console setup (project `roommate-98e3a`) — **done in v1.8.1**: Android app registered, `google-services.json` in `android/app/`, web client ID configured in `capacitor.config.json` and `strings.xml`. For reference, the one-time steps were:
 
 1. **Add app → Android**, package name `com.roommate.app`.
 2. Add the signing certificate fingerprints (debug keystore used for
@@ -208,9 +208,8 @@ One-time Firebase Console setup (project `roommate-98e3a`):
    (build picks it up automatically; not required to compile).
 4. From that file, take the **web client ID** (`oauth_client` with
    `client_type: 3`, ends with `.apps.googleusercontent.com`) and
-   replace `REPLACE_WITH_WEB_CLIENT_ID.apps.googleusercontent.com` in
+   replace `540372308243-qf2qcbdujlgn22ck39r4b3ohvvrpk5i6.apps.googleusercontent.com` in
    `capacitor.config.json` (`plugins.GoogleAuth.androidClientId` and
    `serverClientId`) and in
    `android/app/src/main/res/values/strings.xml` (`server_client_id`).
-5. Rebuild the APK. Until step 4 is done, the Google button in the
-   APK shows a clear English error and email sign-in still works.
+5. Rebuild the APK.
