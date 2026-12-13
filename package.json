@@ -21,5 +21,5 @@
     "test": "node --test src/lib/money.test.js src/lib/household.test.js src/lib/receipts.test.js src/lib/year-simulation.test.js src/lib/authMessages.test.js"
   },
   "type": "module",
-  "version": "1.5.1"
+  "version": "1.5.2"
 }

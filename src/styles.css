@@ -61,7 +61,7 @@ a { color: var(--accent-text); }
   display: flex; align-items: center; gap: 10px; background: none; border: none;
   color: var(--text); font-size: 21px; font-weight: 700; cursor: pointer; padding: 0;
 }
-.brand img { border-radius: 11px; }
+.brand-logo { width: 44px; height: 44px; border-radius: 12px; display: block; }
 .brand strong { color: var(--accent-2); }
 .icon-btn {
   width: 44px; height: 44px; border-radius: 14px; border: 1px solid var(--border);
@@ -422,7 +422,7 @@ h4 { margin: 18px 0 6px; }
   display: flex; align-items: center; justify-content: center; gap: 14px;
   font-size: 34px; font-weight: 800; letter-spacing: -0.01em;
 }
-.welcome-brand img { border-radius: 16px; }
+.welcome-logo { width: 72px; height: 72px; border-radius: 19px; display: block; }
 .welcome-brand strong { color: var(--accent-2); }
 .welcome-words {
   margin: 64px 0 14px; text-align: center;

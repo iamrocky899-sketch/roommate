@@ -743,7 +743,7 @@ export default function App() {
     <div className="app">
       <header className="topbar">
         <button className="brand" onClick={() => goTab('home')}>
-          <img src={APP_ICON} alt="RoomMate" width="40" height="40" />
+          <img className="brand-logo" src={APP_ICON} alt="RoomMate" width="44" height="44" />
           <span>Room<strong>Mate</strong></span>
         </button>
         <button className="icon-btn" aria-label="Search" onClick={() => setSearchOpen((v) => !v)}>🔍</button>
@@ -1409,7 +1409,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.5.1</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.5.2</span></span><span>›</span>
             </button>
           </section>
 
@@ -1417,7 +1417,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.5.1</p>
+            <p className="muted">Split Expenses · Version 1.5.2</p>
             <p>A simple app for splitting expenses between roommates,
               friends and family — create a group, add expenses, see who
               pays whom and how much, and settle up with UPI.</p>
@@ -1445,7 +1445,7 @@ export default function App() {
               }
             }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="developer-credit">RoomMate 1.5.1 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
+          <p className="developer-credit">RoomMate 1.5.2 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 
@@ -1667,7 +1667,7 @@ function Welcome({ existingName, onGoogle, onEmail, onReset, onGuest, onHelp }) 
   return (
     <div className="app welcome">
       <div className="welcome-brand">
-        <img src={APP_ICON} alt="RoomMate app icon" width="56" height="56" />
+        <img className="welcome-logo" src={APP_ICON} alt="RoomMate app icon" width="72" height="72" />
         <span>Room<strong>Mate</strong></span>
       </div>
 
