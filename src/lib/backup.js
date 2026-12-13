@@ -12,6 +12,7 @@
 // accounts. Receipt photos are stripped (hasReceipt flag kept): shared
 // photos live in groups/{id}/receipts and re-fetch on open.
 import { normalizeGroup, isPersonalGroup } from './household.js';
+import { mergeGroupRecords } from './merge.js';
 
 export const BACKUP_DOC_LIMIT_BYTES = 950 * 1024;
 
@@ -82,31 +83,9 @@ const expenseCount = (g) => (g?.expenses ?? []).length;
 function pickNewerGroup(local, remote) {
   if (!local) return remote;
   if (!remote) return local;
-  const remoteWins = groupStamp(remote) > groupStamp(local)
-    || (groupStamp(remote) === groupStamp(local)
-      && expenseCount(remote) > expenseCount(local));
-  const winner = remoteWins ? remote : local;
-  const loser = remoteWins ? local : remote;
-  const receipts = new Map((loser.expenses ?? [])
-    .filter((e) => e.receipt).map((e) => [e.id, e.receipt]));
-  const localReceipts = new Map((local.expenses ?? [])
-    .filter((e) => e.receipt).map((e) => [e.id, e.receipt]));
-  return {
-    ...winner,
-    creatorId: winner.creatorId ?? loser.creatorId ?? null,
-    creatorUid: winner.creatorUid ?? loser.creatorUid ?? null,
-    expenses: (winner.expenses ?? []).map((e) => {
-      // A deleted photo (receiptDeletedAt tombstone) must never come
-      // back via backup; a local-only photo without a tombstone is
-      // preserved so it is not lost before upload.
-      if (e.receiptDeletedAt) {
-        const { receipt, ...rest } = e;
-        return { ...rest, hasReceipt: false };
-      }
-      const photo = localReceipts.get(e.id) ?? receipts.get(e.id);
-      return photo ? { ...e, receipt: photo, hasReceipt: true } : e;
-    }),
-  };
+  // Phase B: per-record merge — records added on either phone survive,
+  // tombstones stay deleted, receipt photos/tombstones handled inside.
+  return mergeGroupRecords(local, remote);
 }
 
 // Merge a backup into local state. Used for auto-restore on a new

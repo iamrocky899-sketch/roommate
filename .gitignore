@@ -4,3 +4,12 @@ dist/
 .env.local
 *.log
 .DS_Store
+
+# Signing secrets - NEVER commit (see SIGNING.md)
+*.keystore
+*.jks
+signing.properties
+keystore.properties
+*.p12
+*.pem
+*.key

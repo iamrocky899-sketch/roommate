@@ -1,6 +1,8 @@
 // RoomMate household logic — rent ledger, food contributions,
 // grocery list. Pure functions, integer paise, unit-tested.
 import { splitEqual, formatINR, computeBalances, simplifyDebts } from './money.js';
+import { normalizeBudget } from './budget.js';
+import { normalizeArchiveState } from './storage.js';
 
 export function emptyHousehold() {
   return {
@@ -36,8 +38,19 @@ export function normalizeGroup(g, fallbackAdminId) {
   const creatorMember = members.find((m) => m.id === creatorId);
   const creatorUid = typeof g.creatorUid === 'string' && g.creatorUid
     ? g.creatorUid : creatorMember?.uid ?? null;
+  // Archive state (Phase F) lives ONLY on shared groups; archive
+  // fields on the personal ledger are stripped, never mixed.
+  const archiveState = normalizeArchiveState(g);
   return {
     ...g,
+    archives: archiveState.archives,
+    archivedThrough: archiveState.archivedThrough,
+    archivedAt: archiveState.archivedAt,
+    // Personal budget (Phase E) lives ONLY on the personal ledger;
+    // a budget field on a shared group is stripped, never shared.
+    budget: g.personal ? normalizeBudget(g.budget) : undefined,
+    revision: Number.isSafeInteger(g.revision) && g.revision > 0 ? g.revision : 0,
+    removedMemberIds: Array.isArray(g.removedMemberIds) ? g.removedMemberIds : [],
     members,
     creatorId,
     creatorUid,
@@ -80,6 +93,7 @@ export const canAddMembers = (g) => !isPersonalGroup(g);
 
 export function monthSpentPaise(g, now = new Date()) {
   return (g?.expenses ?? [])
+    .filter((e) => !e.deletedAt)
     .filter((e) => {
       const d = new Date(e.createdAt);
       return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
@@ -96,6 +110,7 @@ export function homeTotals(groups, meId, now = new Date()) {
     sharedCount: shared.length,
     totalBalance: shared.reduce((sum, g) => sum + (balancesOf(g)[meId] ?? 0), 0),
     monthSpending: shared.reduce((sum, g) => sum + (g.expenses ?? [])
+      .filter((e) => !e.deletedAt)
       .filter((e) => {
         const d = new Date(e.createdAt);
         return d.getMonth() === now.getMonth() && d.getFullYear() === now.getFullYear();
@@ -267,10 +282,10 @@ export function groupToExcelHtml(group, balances, nameOf, formatINR) {
   const rupees = (p) => (p / 100).toFixed(2);
   return '<html xmlns:x="urn:schemas-microsoft-com:office:excel"><head><meta charset="utf-8">' +
     `<title>RoomMate ${esc(g.name)}</title></head><body><h1>RoomMate — ${esc(g.name)}</h1>` +
-    table('Expenses', ['Date', 'Description', 'Category', 'Paid By', 'Amount (INR)', 'Split Type'],
+    table('Expenses', ['Date', 'Description', 'Category', 'Paid By', 'Amount (INR)', 'Split Type', 'Status'],
       g.expenses.map((e) => [
         new Date(e.createdAt).toISOString().slice(0, 10), e.desc, categoryLabel(e.category),
-        nameOf(e.payerId), rupees(e.amountPaise), e.splitType ?? 'equal',
+        nameOf(e.payerId), rupees(e.amountPaise), e.splitType ?? 'equal', e.deletedAt ? 'Deleted' : 'Active',
       ])) +
     table('Balances', ['Member', 'Balance (INR)'],
       g.members.map((m) => [m.name, rupees(balances[m.id] ?? 0)])) +
@@ -334,6 +349,9 @@ function nextPeriod(period) {
 
 export function applyRecurringToGroup(group, now = new Date()) {
   const g = normalizeGroup(group);
+  // Phase F: a group frozen by guided rollover is read-only — no new
+  // recurring expenses are ever added to archived history.
+  if (g.archivedAt) return g;
   const memberIds = new Set(g.members.map((m) => m.id));
   const currentPeriod = periodOf(now.getFullYear(), now.getMonth());
   let expenses = g.expenses;
@@ -355,6 +373,9 @@ export function applyRecurringToGroup(group, now = new Date()) {
     let lastAdded = r.lastAdded ?? '';
     for (const period of months) {
       if (period === currentPeriod && now.getDate() < dayOfMonth) break;
+      // Archived months are read-only: never backfill into them,
+      // just advance lastAdded past them.
+      if (g.archivedThrough && period <= g.archivedThrough) { lastAdded = period; continue; }
       const id = `rec-${r.id}-${period}`;
       if (!existingIds.has(id)) {
         const [y, m] = period.split('-').map(Number);
@@ -386,7 +407,7 @@ export function buildActivityEvents(groups) {
     const fmt = formatINR;
     for (const e of g.expenses) {
       events.push({ id: `e-${g.id}-${e.id}`, at: e.createdAt, icon: e.recurring ? '🔁' : '🧾',
-        text: `${nameOf(e.payerId)} paid ${fmt(e.amountPaise)} for "${e.desc}"`, groupName: g.name });
+        text: `${nameOf(e.payerId)} paid ${fmt(e.amountPaise)} for "${e.desc}"${e.deletedAt ? ' (deleted)' : ''}`, groupName: g.name });
       for (const c of e.comments ?? []) {
         events.push({ id: `c-${g.id}-${c.id}`, at: c.createdAt, icon: '💬',
           text: `${nameOf(c.authorId)} commented on "${e.desc}": ${c.text}`, groupName: g.name });
@@ -394,7 +415,7 @@ export function buildActivityEvents(groups) {
     }
     for (const st of g.settlements) {
       events.push({ id: `s-${g.id}-${st.id}`, at: st.createdAt, icon: '✅',
-        text: `${nameOf(st.fromId)} settled ${fmt(st.amountPaise)} with ${nameOf(st.toId)}`, groupName: g.name });
+        text: `${nameOf(st.fromId)} settled ${fmt(st.amountPaise)} with ${nameOf(st.toId)}${st.deletedAt ? ' (deleted)' : ''}`, groupName: g.name });
     }
     const hh = g.household;
     for (const r of hh.rent) {
@@ -422,7 +443,7 @@ export function groupToPdfHtml(group, balances, payments, nameOf, formatINR, dat
   const g = normalizeGroup(group);
   const rows = g.expenses.map((e) =>
     `<tr><td>${new Date(e.createdAt).toLocaleDateString('en-IN')}</td><td>${esc(e.desc)}</td>` +
-    `<td>${esc(categoryLabel(e.category))}</td><td>${esc(nameOf(e.payerId))}</td>` +
+    `<td>${esc(categoryLabel(e.category))}${e.deletedAt ? ' (deleted)' : ''}</td><td>${esc(nameOf(e.payerId))}</td>` +
     `<td style="text-align:right">${esc(formatINR(e.amountPaise))}</td></tr>`).join('');
   const balRows = g.members.map((m) =>
     `<tr><td>${esc(m.name)}</td><td style="text-align:right">${esc(formatINR(balances[m.id] ?? 0))}</td></tr>`).join('');

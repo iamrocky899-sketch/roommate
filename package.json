@@ -19,8 +19,8 @@
     "build": "vite build",
     "dev": "vite",
     "preview": "vite preview",
-    "test": "node --test src/lib/money.test.js src/lib/household.test.js src/lib/receipts.test.js src/lib/year-simulation.test.js src/lib/authMessages.test.js src/lib/backup.test.js"
+    "test": "node --test src/lib/money.test.js src/lib/household.test.js src/lib/receipts.test.js src/lib/year-simulation.test.js src/lib/authMessages.test.js src/lib/backup.test.js src/lib/merge.test.js src/lib/dashboard.test.js src/lib/budget.test.js src/lib/reminders.test.js src/lib/storage.test.js src/lib/regression.test.js"
   },
   "type": "module",
-  "version": "1.8.1"
+  "version": "1.9.0"
 }

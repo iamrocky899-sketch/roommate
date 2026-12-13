@@ -28,10 +28,11 @@ import {
 import {
   initializeFirestore, getFirestore, persistentLocalCache,
   doc, setDoc, getDoc, getDocs, updateDoc, deleteDoc, arrayUnion,
-  collection, query, where, onSnapshot, enableNetwork, disableNetwork,
+  collection, query, where, onSnapshot, enableNetwork, disableNetwork, runTransaction,
 } from 'firebase/firestore';
 import { firebaseConfig } from './firebaseConfig.js';
 import { expenseForCloud, receiptTooLarge } from './receipts.js';
+import { mergeGroupRecords } from './merge.js';
 import {
   makeAccountBackup, parseAccountBackup, estimateBackupBytes, BACKUP_DOC_LIMIT_BYTES,
 } from './backup.js';
@@ -212,16 +213,43 @@ export async function deleteCloudGroup(group) {
 
 export async function uploadGroup(group, uid) {
   ensure();
-  const data = groupDocForCloud(group, uid);
-  if (estimateDocBytes(data) > GROUP_DOC_LIMIT_BYTES) {
-    throw new Error('This group has grown too large to sync (over ~950 KB). '
-      + 'Please take a JSON backup from Settings, then start a fresh group for the new period.');
+  const ref = doc(db, 'groups', group.id);
+  const baseRevision = group.revision ?? 0;
+  let data;
+  const writeMerged = (serverGroup) => {
+    // Revision check (app-layer, Phase B): if the server copy moved
+    // ahead of the revision this phone edited from, merge per-record
+    // instead of overwriting — concurrent expenses both survive.
+    const merged = serverGroup
+      ? mergeGroupRecords(group, { ...serverGroup, id: group.id })
+      : group;
+    const nextRevision = Math.max(serverGroup?.revision ?? 0, baseRevision) + 1;
+    data = { ...groupDocForCloud(merged, uid), revision: nextRevision };
+    if (estimateDocBytes(data) > GROUP_DOC_LIMIT_BYTES) {
+      throw new Error('This group has grown too large to sync (over ~950 KB). '
+        + 'Please take a JSON backup from Settings, then start a fresh group for the new period.');
+    }
+    return data;
+  };
+  const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (online) {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      tx.set(ref, writeMerged(snap.exists() ? snap.data() : null));
+    });
+  } else {
+    // Offline: transactions cannot run. Queue a normal write stamped
+    // with the base revision; on reconnect the listener merge +
+    // next transactional write reconcile per-record. The user is
+    // never blocked from recording an expense offline.
+    data = { ...groupDocForCloud(group, uid), revision: baseRevision + 1, pendingBaseRevision: baseRevision };
+    if (estimateDocBytes(data) > GROUP_DOC_LIMIT_BYTES) {
+      throw new Error('This group has grown too large to sync (over ~950 KB). '
+        + 'Please take a JSON backup from Settings, then start a fresh group for the new period.');
+    }
+    await setDoc(ref, data);
   }
-  await setDoc(doc(db, 'groups', group.id), data);
   if (group.personal) {
-    // Personal Expenses are private and solo: never publish an invite
-    // code for them, so nobody can ever join the personal ledger.
-    // (Also removes a code an older app version may have published.)
     if (group.code) {
       try { await deleteDoc(doc(db, 'inviteCodes', group.code)); } catch { /* none */ }
     }
@@ -291,32 +319,14 @@ export function watchGroups(uid, cb, onError) {
   }, (err) => onError?.(err));
 }
 
-// Merge remote groups into local: remote wins when its updatedAt is newer;
-// purely-local groups (not yet uploaded) are kept.
+// Merge remote groups into local per-record (Phase B): records added
+// on either phone survive; tombstones stay deleted; purely-local
+// groups are kept. Receipt photos/tombstones handled in merge.js.
 export function mergeGroups(local, remote) {
   const byId = new Map(local.map((g) => [g.id, g]));
   for (const r of remote) {
     const l = byId.get(r.id);
-    // Strictly-newer remote wins; equal timestamps keep local (echo-safe).
-    if (!l || (r.updatedAt ?? 0) > (l.updatedAt ?? 0)) {
-      // Preserve local-only receipt photos the cloud copy doesn't carry.
-      const receipts = new Map((l?.expenses ?? [])
-        .filter((e) => e.receipt).map((e) => [e.id, e.receipt]));
-      byId.set(r.id, {
-        ...r,
-        // Never lose creator fields: keep the local ones if remote lacks them.
-        creatorId: r.creatorId ?? l?.creatorId ?? null,
-        creatorUid: r.creatorUid ?? l?.creatorUid ?? null,
-        // A receipt deleted by any member carries receiptDeletedAt
-        // in the newer group doc: it must disappear here too — never
-        // resurrect it from the local copy or re-upload it. Without
-        // the tombstone, a local-only photo (not uploaded yet) is
-        // preserved so a rename by another member cannot lose it.
-        expenses: (r.expenses ?? []).map((e) => (!e.receiptDeletedAt && receipts.has(e.id)
-          ? { ...e, receipt: receipts.get(e.id), hasReceipt: true }
-          : { ...e, hasReceipt: Boolean(e.hasReceipt && !e.receiptDeletedAt) })),
-      });
-    }
+    byId.set(r.id, l ? mergeGroupRecords(l, r) : r);
   }
   return [...byId.values()];
 }
@@ -345,6 +355,7 @@ export async function joinByCode(code, user, me) {
     }));
     group.updatedAt = Date.now();
     group.updatedBy = user.uid;
+    group.revision = (group.revision ?? 0) + 1;
     await setDoc(ref, group);
   }
   if (group.code) {

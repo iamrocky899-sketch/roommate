@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   toPaise, formatINR, splitEqual, splitExact, splitPercent, splitItems,
-  categoryTotals, expensesToCsv, computeBalances, simplifyDebts,
+  expensesToCsv, computeBalances, simplifyDebts,
   computeAwards, upiLink, inviteCode, toPaiseSafe, amountInWords, adjustExactShares,
 } from './lib/money.js';
 import {
@@ -13,12 +13,29 @@ import {
   buildActivityEvents, groupToPdfHtml, isPersonalGroup, sharedGroupsOf,
   personalGroupOf, canAddMembers, monthSpentPaise, homeTotals,
 } from './lib/household.js';
+import { monthlyDashboard, shiftPeriod, periodOfDate, periodLabel } from './lib/dashboard.js';
+import {
+  budgetStatus, setMonthlyBudget, setCategoryBudget, rolloverBudget,
+} from './lib/budget.js';
+import {
+  DEFAULT_REMINDER_SETTINGS, normalizeReminderSettings,
+  settlementReminders, dismissReminders, nextReminderDate,
+} from './lib/reminders.js';
 import { makeT } from './lib/i18n.js';
 import { TERMS_META, TERMS_SUMMARY, TERMS_SECTIONS } from './lib/terms.js';
 import { APP_ICON } from './lib/icon.js';
 import { authErrorMessage } from './lib/authMessages.js';
 import { makeAccountBackup, mergeAccountBackup, isEmptyState } from './lib/backup.js';
-const APP_VERSION = '1.8.1';
+import {
+  newId, tombstoneRecord, restoreRecord, insertRecordOnce,
+  findNearDuplicateExpense, findNearDuplicateSettlement, activeRecords,
+} from './lib/merge.js';
+import {
+  storageStatus, makeArchiveBackup, verifyArchiveBackup, archivePeriod,
+  restoreArchive, restoreFromArchiveBackup, rolloverGroup, archivedRecords,
+  isRecordArchived, currentPeriod as storageCurrentPeriod,
+} from './lib/storage.js';
+const APP_VERSION = '1.9.0';
 import QRCode from 'qrcode';
 import {
   mergeReceiptsIntoGroup, pendingReceipts, dataUrlBytes, RECEIPT_TARGET_BYTES,
@@ -73,7 +90,7 @@ const CATEGORIES = [
 ];
 const GROUP_TYPES = ['Flat / Roommates', 'Trip', 'Couple', 'Family', 'Office', 'Personal', 'Other'];
 
-const uid = () => Math.random().toString(36).slice(2, 10);
+const uid = () => newId(); // crypto.randomUUID (Phase B ID hardening)
 const monthKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
 
 function emptyGroup({ name, type, members, personal = false }) {
@@ -122,13 +139,18 @@ function loadState() {
 // Add due recurring expenses (monthly, with catch-up for missed
 // months) — runs on load. Logic lives in lib/household.js (tested).
 function applyRecurring(state) {
-  const groups = state.groups.map((g) => applyRecurringToGroup(g));
+  // Recurring catch-up + personal budget month rollover (Phase E):
+  // finished months snapshot into budget history on app open, limits
+  // carry forward. Personal only; shared groups are untouched.
+  const groups = state.groups.map((g) => rolloverBudget(applyRecurringToGroup(g)));
   return groups.some((g, i) => g !== state.groups[i]) ? { ...state, groups } : state;
 }
 
 const DEFAULT_SETTINGS = {
   appearance: 'dark', sound: false, email: '', notifDismissed: false,
   notif: { expenses: true, settlements: true, groups: true, reminders: true },
+  // Smart Settlement Reminders (Phase D): in-app only, 1st of month.
+  settlementReminders: { ...DEFAULT_REMINDER_SETTINGS },
 };
 
 function groupBalances(g) {
@@ -156,13 +178,539 @@ function beep() {
   } catch { /* no audio */ }
 }
 
+// Monthly Financial Dashboard (Phase C) — read-only analytics for one
+// group. Personal Expenses get their own separate dashboard; group
+// money and personal money are never mixed (tested in dashboard.test.js).
+function deltaText(cmp) {
+  if (cmp.deltaPaise === 0) return 'Same as last month';
+  const arrow = cmp.deltaPaise > 0 ? '▲' : '▼';
+  const pct = cmp.percent === null ? 'new' : `${Math.abs(cmp.percent)}%`;
+  return `${arrow} ${formatINR(Math.abs(cmp.deltaPaise))} (${pct}) vs last month`;
+}
+
+// Personal Expense Budget (Phase E) — optional monthly limits that
+// live only inside Personal Expenses. Warnings are in-app only:
+// amber at 75%, red at 100%+. No push, no background work.
+function PersonalBudget({ group, period, onBudgetChange }) {
+  const s = useMemo(() => budgetStatus(group, period), [group, period]);
+  const isCurrent = period === s.currentPeriod;
+  const [overallInput, setOverallInput] = useState('');
+  const [catInputs, setCatInputs] = useState({});
+  const [msg, setMsg] = useState('');
+  const rupees = (paise) => (paise > 0 ? String(paise / 100) : '');
+  const save = (raw, apply, label) => {
+    const paise = toPaiseSafe(raw);
+    if (paise <= 0) { setMsg(`Enter a valid ${label} amount in rupees.`); return; }
+    setMsg('');
+    onBudgetChange((g) => apply(g, paise));
+  };
+  const bar = (row) => (
+    <div className="dash-bar-track">
+      <div className={`dash-bar-fill budget-fill level-${row.level}`}
+        style={{ width: `${row.percent === null ? 0 : Math.min(100, Math.max(2, row.percent))}%` }} />
+    </div>
+  );
+  const levelChip = (row) => row.level === 'exceeded'
+    ? <span className="budget-chip exceeded">Over budget</span>
+    : row.level === 'warning'
+      ? <span className="budget-chip warning">75%+ used</span> : null;
+  return (
+    <section className="card budget-card">
+      <h3>🎯 Monthly Budget · {periodLabel(period)}</h3>
+      <p className="muted small">
+        Only for your Personal Expenses — never mixed with any group.
+        {!isCurrent && ' This is a past month (read-only); budget editing applies to the current month.'}
+      </p>
+
+      {s.hasBudget ? (
+        <>
+          <div className="budget-summary">
+            <div>
+              <span className="dash-stat-label">Spent</span>
+              <strong className="budget-big">{formatINR(s.spentPaise)}</strong>
+            </div>
+            <div>
+              <span className="dash-stat-label">Budget</span>
+              <strong className="budget-big">{formatINR(s.budgetPaise)}</strong>
+            </div>
+            <div>
+              <span className="dash-stat-label">{s.remainingPaise >= 0 ? 'Remaining' : 'Over by'}</span>
+              <strong className={`budget-big ${s.remainingPaise >= 0 ? 'pos' : 'neg'}`}>
+                {formatINR(Math.abs(s.remainingPaise))}
+              </strong>
+            </div>
+          </div>
+          {bar(s)}
+          <p className="muted small">{s.percent}% of monthly budget used {levelChip(s)}</p>
+          {s.level === 'warning' && (
+            <p className="budget-alert warning">
+              ⚠️ You have used {s.percent}% of your monthly budget.
+              {' '}{formatINR(s.remainingPaise)} remaining.
+            </p>
+          )}
+          {s.level === 'exceeded' && (
+            <p className="budget-alert exceeded">
+              🔴 Monthly budget exceeded by {formatINR(-s.remainingPaise)}.
+            </p>
+          )}
+        </>
+      ) : (
+        <p className="muted">
+          No overall budget set for this month. Spent so far: {formatINR(s.spentPaise)}.
+        </p>
+      )}
+
+      {isCurrent && (
+        <div className="budget-edit-row">
+          <input type="number" inputMode="decimal" min="0" aria-label="Monthly budget in rupees"
+            placeholder="Monthly budget (₹)"
+            key={`overall-${s.budgetPaise}`}
+            defaultValue={rupees(s.budgetPaise)}
+            onChange={(e) => setOverallInput(e.target.value)} />
+          <button className="primary"
+            onClick={() => save(overallInput || rupees(s.budgetPaise),
+              (g, p) => setMonthlyBudget(g, p), 'monthly budget')}>
+            {s.hasBudget ? 'Update' : 'Set budget'}
+          </button>
+          {s.hasBudget && (
+            <button className="ghost"
+              onClick={() => onBudgetChange((g) => setMonthlyBudget(g, 0))}>
+              Remove
+            </button>
+          )}
+        </div>
+      )}
+      {msg && <p className="neg small">{msg}</p>}
+
+      <h4 className="budget-subhead">Category budgets</h4>
+      {s.categories.map((c) => (
+        <div className="dash-bar-row" key={c.id}>
+          <div className="dash-bar-head">
+            <span>{c.label} {levelChip(c)}</span>
+            <strong>
+              {formatINR(c.spentPaise)}
+              {c.budgetPaise > 0 && (
+                <span className="muted small"> / {formatINR(c.budgetPaise)} · {c.percent}%</span>
+              )}
+            </strong>
+          </div>
+          {c.budgetPaise > 0 && bar(c)}
+          {c.budgetPaise > 0 && (
+            <p className="muted small dash-member-sub">
+              {c.remainingPaise >= 0
+                ? `${formatINR(c.remainingPaise)} remaining`
+                : `Over by ${formatINR(-c.remainingPaise)}`}
+            </p>
+          )}
+          {isCurrent && (
+            <div className="budget-edit-row small-row">
+              <input type="number" inputMode="decimal" min="0"
+                aria-label={`${c.label} budget in rupees`}
+                placeholder={`${c.label} budget (₹)`}
+                key={`${c.id}-${c.budgetPaise}`}
+                defaultValue={rupees(c.budgetPaise)}
+                onChange={(e) => setCatInputs((v) => ({ ...v, [c.id]: e.target.value }))} />
+              <button className="ghost small"
+                onClick={() => save(catInputs[c.id] ?? rupees(c.budgetPaise),
+                  (g, p) => setCategoryBudget(g, c.id, p), `${c.label} budget`)}>
+                {c.budgetPaise > 0 ? 'Update' : 'Set'}
+              </button>
+              {c.budgetPaise > 0 && (
+                <button className="ghost small"
+                  onClick={() => onBudgetChange((g) => setCategoryBudget(g, c.id, 0))}>
+                  Remove
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      ))}
+
+      {s.history.length > 0 && (
+        <>
+          <h4 className="budget-subhead">Budget history</h4>
+          {s.history.map((h) => (
+            <div className="row budget-history-row" key={h.period}>
+              <span>
+                {periodLabel(h.period)}
+                <br />
+                <span className="muted small">
+                  {h.categories.filter((c) => c.budgetPaise > 0 || c.spentPaise > 0)
+                    .map((c) => `${c.label} ${formatINR(c.spentPaise)}${c.budgetPaise > 0 ? `/${formatINR(c.budgetPaise)}` : ''}`)
+                    .join(' · ') || 'No spending'}
+                </span>
+              </span>
+              <span className="dash-compare">
+                <strong>{formatINR(h.spentPaise)}{h.budgetPaise > 0 ? ` / ${formatINR(h.budgetPaise)}` : ''}</strong>
+                <span className={`small ${h.level === 'exceeded' ? 'neg' : h.level === 'warning' ? 'budget-warn-text' : 'muted'}`}>
+                  {h.percent === null ? 'No budget' : `${h.percent}% used`}
+                </span>
+              </span>
+            </div>
+          ))}
+          <p className="muted small">
+            Past months keep the budget that applied then — editing today
+            never changes history. Your budget rolls over to each new month.
+          </p>
+        </>
+      )}
+    </section>
+  );
+}
+
+// Storage Monitoring & Safe Archiving (Phase F). Shared groups only —
+// Personal Expenses/Budgets are never archived here. Archiving never
+// deletes records: after a verified backup download and explicit
+// confirmation the period becomes read-only, fully accessible below,
+// and Restore lifts the lock. Guided rollover freezes this group and
+// starts a fresh one with the same members.
+function StorageArchive({ group, meId, nameOf, onArchiveChange, onRollover, onDownload }) {
+  const status = useMemo(() => storageStatus(group), [group]);
+  const history = useMemo(() => archivedRecords(group), [group]);
+  const [through, setThrough] = useState(() => shiftPeriod(periodOfDate(), -1));
+  const [verified, setVerified] = useState(null); // { period, backup }
+  const [msg, setMsg] = useState('');
+  const levelChip = {
+    ok: ['✅ Healthy', 'ok'], notice: ['🟡 Growing', 'notice'],
+    warning: ['⚠️ Near limit', 'warning'], critical: ['🔴 At limit', 'critical'],
+  }[status.level];
+  const downloadBackup = (period) => {
+    try {
+      const backup = makeArchiveBackup(group, period);
+      const check = verifyArchiveBackup(backup, group);
+      if (!check.ok) { setMsg(`⚠️ Backup verification failed. ${check.errors.join(' ')}`); return null; }
+      onDownload(JSON.stringify(backup, null, 2),
+        `roommate-archive-${group.name.toLowerCase().replace(/\s+/g, '-')}-${period}.json`,
+        'application/json');
+      setVerified({ period, backup });
+      setMsg(`✅ Archive backup up to ${periodLabel(period)} downloaded and verified `
+        + `(${backup.counts.expenses} expenses, ${backup.counts.settlements} settlements, `
+        + `${formatINR(backup.totalsPaise.expenses)} total). Keep this file safe, `
+        + 'then archive below.');
+      return backup;
+    } catch (err) { setMsg(`⚠️ ${err.message}`); return null; }
+  };
+  const archiveNow = () => {
+    if (!verified || verified.period !== through) {
+      setMsg('⚠️ First download the verified archive backup for this month.');
+      return;
+    }
+    if (!window.confirm(
+      `Archive "${group.name}" up to ${periodLabel(through)}?\n\n`
+      + 'Nothing will be deleted. Records up to this month become read-only '
+      + 'history (still visible to all members), balances and totals do not '
+      + 'change, and you can restore (unlock) anytime.')) return;
+    try {
+      onArchiveChange((g) => archivePeriod(g, {
+        throughPeriod: through, backup: verified.backup, confirmed: true, byId: meId,
+      }));
+      setVerified(null);
+      setMsg(`🗄️ Archived up to ${periodLabel(through)}. History below is read-only; `
+        + 'nothing was deleted.');
+    } catch (err) { setMsg(`⚠️ ${err.message}`); }
+  };
+  const rolloverNow = () => {
+    const period = storageCurrentPeriod();
+    const backup = downloadBackup(period);
+    if (!backup) return;
+    if (!window.confirm(
+      `Start a fresh group for the new period?\n\n`
+      + `"${group.name}" will be frozen read-only (all history stays accessible, `
+      + 'nothing is deleted) and a new group with the same members will open. '
+      + 'A verified archive backup was just downloaded.')) return;
+    try { onRollover(backup); } catch (err) { setMsg(`⚠️ ${err.message}`); }
+  };
+  const restoreFromFile = async (file) => {
+    if (!file) return;
+    try {
+      const backup = JSON.parse(await file.text());
+      const preview = restoreFromArchiveBackup(group, backup);
+      const addedTotal = Object.values(preview.added).reduce((s, n) => s + n, 0);
+      onArchiveChange((g) => restoreFromArchiveBackup(g, backup).group);
+      setMsg(addedTotal
+        ? `♻️ Recovered ${addedTotal} record(s) from the archive backup. No duplicates created.`
+        : '✅ Archive backup verified — every record is already present, nothing duplicated.');
+    } catch (err) { setMsg(`⚠️ ${err.message}`); }
+  };
+  return (
+    <section className="card storage-card">
+      <h3>🗄️ Storage &amp; Archive</h3>
+      <div className="row">
+        <span>Estimated group size<br />
+          <span className="muted small">Estimate from this phone — not the exact server size.
+            Firestore allows 1 MiB per group document; RoomMate warns at ~950 KB.</span></span>
+        <span className="storage-size">
+          <strong>{status.sizeText}</strong>
+          <span className={`storage-chip level-${levelChip[1]}`}>{levelChip[0]}</span>
+        </span>
+      </div>
+      <div className="dash-bar-track" role="img"
+        aria-label={`Storage ${status.percentOfLimit}% of the 1 MiB limit`}>
+        <div className={`dash-bar-fill storage-fill level-${status.level}`}
+          style={{ width: `${Math.min(100, Math.max(2, status.percentOfLimit))}%` }} />
+      </div>
+      <p className="muted small">{status.percentOfLimit}% of the 1 MiB limit ·{' '}
+        {status.counts.expenses} expenses · {status.counts.settlements} settlements ·{' '}
+        {status.counts.chat} chat messages · {status.counts.comments} comments</p>
+      <p className={status.level === 'ok' ? 'muted' : 'storage-recommend'}>{status.recommendation}</p>
+      {group.archivedAt
+        ? <p className="storage-alert">🔒 This group was frozen by guided rollover and is
+            read-only. All history remains accessible; restore an archive below to unlock.</p>
+        : group.archivedThrough && (
+          <p className="storage-alert">🗄️ Archived up to {periodLabel(group.archivedThrough)} —
+            those records are read-only history. Nothing was deleted.</p>)}
+      {msg && <p className="muted">{msg}</p>}
+
+      <h4 className="budget-subhead">Archive old months</h4>
+      <p className="muted small">Step 1: download the verified backup. Step 2: confirm
+        archiving. If verification fails, archiving is cancelled automatically.
+        Personal Expenses are never included.</p>
+      <div className="budget-edit-row">
+        <input type="month" value={through} max={shiftPeriod(periodOfDate(), -1)}
+          aria-label="Archive up to month"
+          onChange={(e) => { setThrough(e.target.value); setVerified(null); }} />
+        <button className="ghost" onClick={() => downloadBackup(through)}>
+          💾 Verified backup
+        </button>
+      </div>
+      <button className="primary wide" disabled={!verified || verified.period !== through}
+        onClick={archiveNow}>
+        🗄️ Archive up to {through ? periodLabel(through) : '…'}
+      </button>
+      <button className="ghost wide" onClick={rolloverNow}>
+        🔄 Guided rollover — fresh group, same members
+      </button>
+      <label className="settings-row file-row">
+        <span>♻️ Restore records from archive backup<br />
+          <span className="muted small">Merges missing records back by ID — never duplicates</span></span>
+        <span>›</span>
+        <input type="file" accept=".json,application/json" hidden
+          onChange={(e) => { restoreFromFile(e.target.files?.[0]); e.target.value = ''; }} />
+      </label>
+
+      {(group.archives ?? []).length > 0 && (
+        <>
+          <h4 className="budget-subhead">Archive history</h4>
+          {[...group.archives].reverse().map((a) => (
+            <div className="row" key={a.id}>
+              <span>
+                {a.rollover ? '🔄 Rollover archive' : '🗄️ Archive'} up to {periodLabel(a.throughPeriod)}
+                <br /><span className="muted small">
+                  {a.counts?.expenses ?? 0} expenses · {formatINR(a.totalsPaise?.expenses ?? 0)} ·{' '}
+                  {a.backupVerified ? 'backup verified ✅' : 'backup not verified'} ·{' '}
+                  {new Date(a.archivedAt).toLocaleDateString('en-IN')}
+                  {a.restoredAt ? ' · restored' : ''}
+                </span>
+              </span>
+              {!a.restoredAt && (
+                <button className="ghost small" onClick={() => {
+                  if (window.confirm(`Restore (unlock) the archive up to ${periodLabel(a.throughPeriod)}? Records stay exactly as they are.`)) {
+                    onArchiveChange((g) => restoreArchive(g, a.id));
+                    setMsg('♻️ Archive restored — the period is editable again.');
+                  }
+                }}>Restore</button>
+              )}
+            </div>
+          ))}
+        </>
+      )}
+
+      {(history.counts.expenses > 0 || history.counts.settlements > 0) && (
+        <>
+          <h4 className="budget-subhead">🔒 Read-only archived history</h4>
+          {history.expenses.map((e) => (
+            <div className="row" key={e.id}>
+              <span>🧾 {e.desc}{e.deletedAt ? ' (deleted)' : ''}<br />
+                <span className="muted small">{nameOf(e.payerId)} ·{' '}
+                  {new Date(e.createdAt).toLocaleDateString('en-IN')}</span></span>
+              <strong>{formatINR(e.amountPaise)}</strong>
+            </div>
+          ))}
+          {history.settlements.map((s) => (
+            <div className="row" key={s.id}>
+              <span>✅ {nameOf(s.fromId)} → {nameOf(s.toId)}<br />
+                <span className="muted small">{new Date(s.createdAt).toLocaleDateString('en-IN')}</span></span>
+              <strong>{formatINR(s.amountPaise)}</strong>
+            </div>
+          ))}
+          {(history.counts.expenses > history.expenses.length
+            || history.counts.settlements > history.settlements.length) && (
+            <p className="muted small">Showing the latest {history.expenses.length} of{' '}
+              {history.counts.expenses} archived expenses and {history.settlements.length} of{' '}
+              {history.counts.settlements} settlements. Full history stays in the group,
+              exports and your archive backup.</p>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
+function AnalyticsDashboard({ group, isPersonal, isSolo, t, meId, nameOf, onExportCsv, onExportExcel, onExportPdf, onBudgetChange, onArchiveChange, onRollover, onDownload }) {
+  const currentPeriod = periodOfDate();
+  const [period, setPeriod] = useState(currentPeriod);
+  const d = useMemo(() => monthlyDashboard(group, period), [group, period]);
+  const maxCategory = Math.max(1, ...d.categories.map((c) => c.totalPaise));
+  const maxShare = Math.max(1, ...d.members.map((m) => m.sharePaise));
+  const stat = (label, value, sub) => (
+    <div className="dash-stat">
+      <span className="dash-stat-label">{label}</span>
+      <strong className="dash-stat-value">{value}</strong>
+      {sub && <span className="dash-stat-sub">{sub}</span>}
+    </div>
+  );
+  const compareRow = (label, cmp) => (
+    <div className="row" key={label}>
+      <span>{label}<br /><span className="muted small">Last month {formatINR(cmp.previousPaise)}</span></span>
+      <span className="dash-compare">
+        <strong>{formatINR(cmp.currentPaise)}</strong>
+        <span className={`small ${cmp.deltaPaise > 0 ? 'neg' : cmp.deltaPaise < 0 ? 'pos' : 'muted'}`}>
+          {deltaText(cmp)}
+        </span>
+      </span>
+    </div>
+  );
+  return (
+    <>
+      <section className="card dash-hero">
+        <div className="dash-head">
+          <h3>{isPersonal ? 'Personal Dashboard' : 'Monthly Dashboard'}</h3>
+          <div className="dash-month-picker">
+            <button className="icon-btn" aria-label="Previous month"
+              onClick={() => setPeriod((p) => shiftPeriod(p, -1))}>‹</button>
+            <input type="month" value={period} max={currentPeriod} aria-label="Select month"
+              onChange={(e) => e.target.value && setPeriod(e.target.value)} />
+            <button className="icon-btn" aria-label="Next month" disabled={period >= currentPeriod}
+              onClick={() => setPeriod((p) => shiftPeriod(p, 1))}>›</button>
+          </div>
+        </div>
+        <p className="hero-label">TOTAL EXPENSES · {d.periodLabel.toUpperCase()}</p>
+        <h2 className="dash-total">{formatINR(d.totalExpensesPaise)}</h2>
+        <p className="dash-hero-sub">
+          {d.expenseCount} expense{d.expenseCount === 1 ? '' : 's'} · {deltaText(d.comparison.expenses)}
+        </p>
+        <div className="dash-stats">
+          {!isPersonal && stat('Total Rent (ledger)', formatINR(d.rent.assignedPaise),
+            `Paid ${formatINR(d.rent.paidPaise)} · Pending ${formatINR(d.rent.pendingPaise)}`)}
+          {!isPersonal && stat('Total Food Contributions (ledger)', formatINR(d.food.contributionsPaise),
+            d.food.expectedPaise > 0
+              ? `Expected ${formatINR(d.food.expectedPaise)}${d.food.deficitPaise > 0 ? ` · Short ${formatINR(d.food.deficitPaise)}` : ' · Fully covered'}`
+              : 'No fixed food target')}
+          {stat('Total Grocery', formatINR(d.groceryPaise), deltaText(d.comparison.grocery))}
+          {!isPersonal && stat('Pending Dues',
+            formatINR(d.pending.duesPaise + d.pending.settlementPaise),
+            `Rent/food ${formatINR(d.pending.duesPaise)} · Settlement ${formatINR(d.pending.settlementPaise)}`)}
+        </div>
+        {!isPersonal && (
+          <p className="dash-note">
+            Total Expenses counts shared expenses only (Grocery is part of it).
+            Rent and Food cards are household-ledger totals shown separately —
+            they are never added into Total Expenses, so nothing is double-counted.
+          </p>
+        )}
+      </section>
+
+      {isPersonal && (
+        <PersonalBudget group={group} period={period} onBudgetChange={onBudgetChange} />
+      )}
+
+      <section className="card">
+        <h3>Compared with {d.previousPeriodLabel}</h3>
+        {compareRow('Total expenses', d.comparison.expenses)}
+        {!isPersonal && compareRow('Rent', d.comparison.rent)}
+        {!isPersonal && compareRow('Food contributions', d.comparison.food)}
+        {compareRow('Grocery', d.comparison.grocery)}
+      </section>
+
+      <section className="card">
+        <h3>{t('categoryWise')}</h3>
+        {d.categories.length === 0
+          ? <p className="muted">No expenses in {d.periodLabel} yet.</p>
+          : d.categories.map((c, i) => (
+            <div className="dash-bar-row" key={c.category}>
+              <div className="dash-bar-head">
+                <span>{c.label}</span>
+                <strong>{formatINR(c.totalPaise)} <span className="muted small">· {c.percent}%</span></strong>
+              </div>
+              <div className="dash-bar-track">
+                <div className={`dash-bar-fill tone-${i % 4}`}
+                  style={{ width: `${Math.max(2, (c.totalPaise / maxCategory) * 100)}%` }} />
+              </div>
+            </div>
+          ))}
+      </section>
+
+      {!isSolo && (
+        <section className="card">
+          <h3>Member-wise spending</h3>
+          {d.members.map((m, i) => (
+            <div className="dash-bar-row" key={m.memberId}>
+              <div className="dash-bar-head">
+                <span className="slider-person"><Avatar name={m.name} size={28} /> {m.name}</span>
+                <strong>{formatINR(m.sharePaise)} <span className="muted small">share</span></strong>
+              </div>
+              <div className="dash-bar-track">
+                <div className={`dash-bar-fill tone-${i % 4}`}
+                  style={{ width: `${Math.max(2, (m.sharePaise / maxShare) * 100)}%` }} />
+              </div>
+              <p className="muted small dash-member-sub">
+                Paid {formatINR(m.paidPaise)} · Balance{' '}
+                <span className={m.balancePaise >= 0 ? 'pos' : 'neg'}>{formatINR(m.balancePaise)}</span>
+                {' '}· Outstanding {formatINR(m.outstandingPaise)}
+              </p>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {!isPersonal && (
+        <section className="card">
+          <h3>Pending dues</h3>
+          {d.pending.dues.length === 0 && d.pending.payments.length === 0
+            ? <p className="muted">All settled — nothing pending 🎉</p>
+            : (
+              <>
+                {d.pending.dues.map((due) => (
+                  <div className="row" key={due.id}>
+                    <span>{due.memberName} · {due.kind === 'rent' ? 'Rent' : 'Food'} {due.period}</span>
+                    <strong className="neg">{formatINR(due.amountPaise)}</strong>
+                  </div>
+                ))}
+                {d.pending.payments.map((p, i) => (
+                  <div className="row" key={i}>
+                    <span>{p.fromName} → {p.toName}</span>
+                    <strong>{formatINR(p.amountPaise)}</strong>
+                  </div>
+                ))}
+              </>
+            )}
+        </section>
+      )}
+
+      {!isPersonal && (
+        <StorageArchive group={group} meId={meId} nameOf={nameOf}
+          onArchiveChange={onArchiveChange} onRollover={onRollover}
+          onDownload={onDownload} />
+      )}
+
+      <section className="card">
+        <h3>Reports</h3>
+        <button className="ghost wide" onClick={onExportCsv}>{t('csvExport')}</button>
+        <button className="ghost wide" onClick={onExportExcel}>📗 Excel Export (.xls)</button>
+        <button className="ghost wide" onClick={onExportPdf}>{t('pdfExport')}</button>
+      </section>
+    </>
+  );
+}
+
 export default function App() {
   const [state, setState] = useState(() => {
     const loaded = loadState();
     const base = loaded ? applyRecurring(loaded)
       : { me: null, lang: 'english', groups: [], activeGroupId: null };
     return { ...base, settings: { ...DEFAULT_SETTINGS, ...(base.settings ?? {}),
-      notif: { ...DEFAULT_SETTINGS.notif, ...(base.settings?.notif ?? {}) } } };
+      notif: { ...DEFAULT_SETTINGS.notif, ...(base.settings?.notif ?? {}) },
+      settlementReminders: normalizeReminderSettings(base.settings?.settlementReminders) } };
   });
   const [tab, setTab] = useState('home');
   const [view, setView] = useState(null); // null | 'group' | 'add' | 'settle'
@@ -189,6 +737,7 @@ export default function App() {
   const [showWelcome, setShowWelcome] = useState(() => !state.me);
   const [storageError, setStorageError] = useState('');
   const [syncMsg, setSyncMsg] = useState('');
+  const [undoInfo, setUndoInfo] = useState(null); // {groupId,kind,id,label}
   const stateRef = useRef(state);
   stateRef.current = state;
   const [backupInfo, setBackupInfo] = useState({ lastAt: 0, busy: false, error: '' });
@@ -196,6 +745,9 @@ export default function App() {
   // when the app is hidden; backup flushes instantly before that.
   const [appVisible, setAppVisible] = useState(
     typeof document === 'undefined' || document.visibilityState !== 'hidden');
+  // Reminder check date: refreshed on app open/resume only (Phase D,
+  // no polling) so a new month's settlement reminders appear then.
+  const [today, setToday] = useState(() => new Date());
   const [backupReadyUid, setBackupReadyUid] = useState(null);
   const restoredRef = useRef(false);
   const flushBackupRef = useRef(null);
@@ -204,6 +756,7 @@ export default function App() {
   const backupReadyRef = useRef(null); // uid whose restore check finished
   const receiptSyncedRef = useRef(new Map()); // groupId/expenseId -> dataUrl uploaded
   const orphanCleanupRef = useRef(new Set()); // receipt docs already cleanup-attempted
+  const storageCacheRef = useRef({ groups: null, rows: [] }); // Phase F size estimates
 
   const cloudRef = useRef(null);
   // Firebase Auth state — only load Firebase if user signed in before.
@@ -399,6 +952,7 @@ export default function App() {
           new Promise((r) => setTimeout(r, 3000))])
           .finally(() => cloudRef.current?.setCloudNetwork(false));
       } else {
+        setToday(new Date()); // settlement reminder check on resume
         cloudRef.current?.setCloudNetwork(true);
         flushBackupRef.current?.();
       }
@@ -412,7 +966,7 @@ export default function App() {
       if (CapApp?.addListener) {
         capHandles = [
           CapApp.addListener('pause', () => { setAppVisible(false); Promise.race([flushBackupRef.current?.() ?? Promise.resolve(), new Promise((r) => setTimeout(r, 3000))]).finally(() => cloudRef.current?.setCloudNetwork(false)); }),
-          CapApp.addListener('resume', () => { setAppVisible(true); cloudRef.current?.setCloudNetwork(true); flushBackupRef.current?.(); }),
+          CapApp.addListener('resume', () => { setAppVisible(true); setToday(new Date()); cloudRef.current?.setCloudNetwork(true); flushBackupRef.current?.(); }),
         ];
       }
     } catch { /* web build: visibility events are enough */ }
@@ -731,7 +1285,7 @@ export default function App() {
   const myBalance = balances[state.me.id] ?? 0;
   const isSolo = (group?.members.length ?? 0) <= 1;
   const isPersonal = isPersonalGroup(group);
-  const allSettled = !isSolo && payments.length === 0 && (group?.expenses.length ?? 0) > 0;
+  const allSettled = !isSolo && payments.length === 0 && activeRecords(group?.expenses).length > 0;
   const isAdmin = group?.adminId === state.me.id;
   const isCreator = isGroupCreator(group, state.me.id, cloudUser?.uid ?? state.me.uid);
   // Personal Expenses are ALWAYS separate: never mixed into group
@@ -748,10 +1302,35 @@ export default function App() {
       ?.members.find((m) => m.id === d.memberId)?.name ?? '—',
   }));
   const groupMonthSpent = monthSpentPaise(group, now);
+  const personalBudget = personalGroup
+    ? budgetStatus(personalGroup, periodOfDate(now), now) : null;
   const standings = totals.standings.map((p) => {
     const g = sharedGroups.find((x) => x.id === p.groupId);
     return { ...p, fromName: memberName(g, p.fromId), toName: memberName(g, p.toId) };
   });
+  // Smart Settlement Reminders (Phase D): computed locally on open/
+  // resume from outstanding balances; personal never included.
+  const reminderSettings = normalizeReminderSettings(settings.settlementReminders);
+  const reminders = settlementReminders(state.groups, state.me.id, reminderSettings, today);
+  // Storage monitoring (Phase F): local size estimate per shared
+  // group, recomputed only when the groups array changes (no extra
+  // Firestore reads, no repeated expensive calculation).
+  if (storageCacheRef.current.groups !== state.groups) {
+    storageCacheRef.current = {
+      groups: state.groups,
+      rows: sharedGroups.map((g) => ({ group: g, status: storageStatus(g) })),
+    };
+  }
+  const storageRows = storageCacheRef.current.rows;
+  const storageWarnings = storageRows.filter((r) => r.status.level === 'warning'
+    || r.status.level === 'critical');
+  const dismissReminderKeys = (keys, cycle) => setSettings({
+    settlementReminders: dismissReminders(reminderSettings, keys, cycle),
+  });
+  const openSettle = (groupId) => {
+    setState((s) => ({ ...s, activeGroupId: groupId }));
+    setTab('groups'); setView('settle');
+  };
   const openPersonal = () => {
     if (personalGroup) { openGroup(personalGroup.id); return; }
     const g = emptyGroup({
@@ -914,7 +1493,8 @@ export default function App() {
       if (!window.confirm('Importing this backup will replace the current RoomMate data on this phone. Are you sure?')) return;
       setState(() => ({ ...restored,
         settings: { ...DEFAULT_SETTINGS, ...(restored.settings ?? {}),
-          notif: { ...DEFAULT_SETTINGS.notif, ...(restored.settings?.notif ?? {}) } } }));
+          notif: { ...DEFAULT_SETTINGS.notif, ...(restored.settings?.notif ?? {}) },
+          settlementReminders: normalizeReminderSettings(restored.settings?.settlementReminders) } }));
       goTab('home');
       window.alert('Backup imported ✅');
     } catch (err) { window.alert(`Backup import failed: ${err.message}`); }
@@ -938,6 +1518,7 @@ export default function App() {
       // Keep the name for past history (expenses/activity/exports).
       formerMembers: { ...(g.formerMembers ?? {}), [member.id]: member.name },
       members: g.members.filter((m) => m.id !== member.id),
+      removedMemberIds: [...new Set([...(g.removedMemberIds ?? []), member.id])],
       recurring: g.recurring.map((r) => ({
         ...r, participantIds: (r.participantIds ?? []).filter((id) => id !== member.id),
       })),
@@ -1001,7 +1582,7 @@ export default function App() {
   const searchResults = query.trim() ? {
     groups: state.groups.filter((g) => g.name.toLowerCase().includes(query.toLowerCase())),
     expenses: state.groups.flatMap((g) => g.expenses
-      .filter((e) => `${e.desc} ${categoryLabel(e.category)}`.toLowerCase().includes(query.toLowerCase()))
+      .filter((e) => !e.deletedAt && `${e.desc} ${categoryLabel(e.category)}`.toLowerCase().includes(query.toLowerCase()))
       .map((e) => ({ ...e, groupId: g.id, groupName: g.name }))),
   } : { groups: [], expenses: [] };
 
@@ -1023,16 +1604,31 @@ export default function App() {
       setSyncMsg('⚠️ Receipt photo removed here, but the server copy could not be deleted yet — it will retry automatically when you are back online.');
     });
   };
+  const archivedGuard = (record) => {
+    // Phase F: archived records are read-only history.
+    if (!isPersonalGroup(group) && isRecordArchived(group, record)) {
+      window.alert('🔒 This record is in an archived period and is read-only. '
+        + 'Restore the archive from Analytics → Storage & Archive to edit it.');
+      return true;
+    }
+    return false;
+  };
   const expenseRowProps = (e) => ({
     expense: e, nameOf, meId: state.me.id, t, paidByLabel: t('paidBy'),
     onDelete: () => {
-      updateGroup((g) => ({ ...g, expenses: g.expenses.filter((x) => x.id !== e.id) }));
+      if (archivedGuard(e)) return;
+      // Tombstone + Undo: history preserved, balance ignores it,
+      // a stale phone cannot resurrect it.
+      updateGroup((g) => ({ ...g, expenses: g.expenses.map((x) => (x.id === e.id
+        ? tombstoneRecord(x, Date.now(), state.me.id) : x)) }));
+      setUndoInfo({ groupId: group.id, kind: 'expense', id: e.id, label: `Expense "${e.desc}" deleted.` });
       if (e.receipt || e.hasReceipt) deleteReceiptFromServer(group.id, e.id);
       else receiptSyncedRef.current.delete(`${group.id}/${e.id}`);
     },
     // Photo-only delete: expense stays, photo leaves phone + server
     // for every member (hasReceipt flag syncs via the group doc).
     onRemoveReceipt: () => {
+      if (archivedGuard(e)) return;
       updateGroup((g) => ({
         ...g,
         expenses: g.expenses.map((x) => (x.id === e.id
@@ -1040,12 +1636,12 @@ export default function App() {
       }));
       deleteReceiptFromServer(group.id, e.id);
     },
-    onComment: (text) => updateGroup((g) => ({
+    onComment: (text) => { if (archivedGuard(e)) return; updateGroup((g) => ({
       ...g,
       expenses: g.expenses.map((x) => x.id === e.id
         ? { ...x, comments: [...(x.comments ?? []), { id: uid(), authorId: state.me.id, text, createdAt: Date.now() }] }
         : x),
-    })),
+    })); },
   });
 
   return (
@@ -1059,6 +1655,21 @@ export default function App() {
       </header>
 
       {storageError && <section className="card"><p className="neg">{storageError}</p></section>}
+      {undoInfo && (
+        <section className="card row">
+          <span>{undoInfo.label} History is preserved.</span>
+          <span>
+            <button className="primary small" onClick={() => {
+              const key = undoInfo.kind === 'expense' ? 'expenses' : 'settlements';
+              setState((st) => ({ ...st, groups: st.groups.map((g) => (g.id === undoInfo.groupId
+                ? { ...g, updatedAt: Date.now(), [key]: g[key].map((x) => (x.id === undoInfo.id ? restoreRecord(x) : x)) }
+                : g)) }));
+              setUndoInfo(null);
+            }}>Undo</button>{' '}
+            <button className="ghost small" onClick={() => setUndoInfo(null)}>Dismiss</button>
+          </span>
+        </section>
+      )}
 
       {searchOpen && (
         <section className="card search-card">
@@ -1197,6 +1808,12 @@ export default function App() {
             <span className="personal-card-amount">
               <strong>{formatINR(personalMonthSpent)}</strong>
               <span className="muted small">spent this month ›</span>
+              {personalBudget?.hasBudget && (
+                <span className={`small ${personalBudget.level === 'exceeded' ? 'neg'
+                  : personalBudget.level === 'warning' ? 'budget-warn-text' : 'muted'}`}>
+                  🎯 {personalBudget.percent}% of {formatINR(personalBudget.budgetPaise)} budget
+                </span>
+              )}
             </span>
           </button>
 
@@ -1211,6 +1828,72 @@ export default function App() {
                 <button className="primary" onClick={requestNotifications}>Turn on notifications</button>
               </div>
             </section>
+          )}
+
+          {storageWarnings.length > 0 && (
+            <section className="card storage-warning-card">
+              <strong>🗄️ Storage warning</strong>
+              {storageWarnings.map(({ group: g, status }) => (
+                <div className="row" key={g.id}>
+                  <span>{g.name} is about {status.sizeText} ({status.percentOfLimit}% of
+                    Firestore&apos;s 1 MiB group limit). Archive old months after a
+                    verified backup so syncing stays safe — nothing will be deleted.</span>
+                  <button className="ghost small" onClick={() => openGroup(g.id, 'analytics')}>
+                    Open
+                  </button>
+                </div>
+              ))}
+            </section>
+          )}
+
+          {reminders.length > 0 && (
+            <>
+              <div className="row">
+                <h2 className="section-title">🔔 Settlement Reminders</h2>
+                <button className="link-btn"
+                  onClick={() => dismissReminderKeys(reminders.map((r) => r.key), reminders[0].cycle)}>
+                  Dismiss all
+                </button>
+              </div>
+              <section className="card reminder-card">
+                <p className="muted small reminder-sub">
+                  Monthly reminder · due {reminders[0].dueDate.toLocaleDateString('en-IN',
+                    { day: 'numeric', month: 'long', year: 'numeric' })} ·
+                  dismissing snoozes until next month
+                </p>
+                {reminders.slice(0, 8).map((r) => (
+                  <div className="reminder-row" key={r.key}>
+                    <Avatar name={r.fromName} size={36} />
+                    <span className="standing-text">
+                      <strong>{r.fromName}</strong> → <strong>{r.toName}</strong>
+                      <span className="muted"> · {r.groupName}</span>
+                      <br /><span className="muted small">
+                        {r.direction === 'youPay' ? 'You still have to pay'
+                          : r.direction === 'youReceive' ? 'Still to receive'
+                            : 'Settlement pending'}
+                      </span>
+                    </span>
+                    <span className="reminder-actions">
+                      <strong className="neg">{formatINR(r.amountPaise)}</strong>
+                      <span className="reminder-btns">
+                        <button className="ghost small" onClick={() => openSettle(r.groupId)}>
+                          Settle
+                        </button>
+                        {r.fromId !== state.me.id && (
+                          <a className="ghost small button-link" target="_blank" rel="noreferrer"
+                            href={whatsappReminderUrl({
+                              name: r.fromName, amountText: formatINR(r.amountPaise),
+                              what: `settlement to ${r.toName}`, groupName: r.groupName,
+                            })}>💬</a>
+                        )}
+                        <button className="ghost small" aria-label="Dismiss reminder for this month"
+                          onClick={() => dismissReminderKeys([r.key], r.cycle)}>✕</button>
+                      </span>
+                    </span>
+                  </div>
+                ))}
+              </section>
+            </>
           )}
 
           {dues.length > 0 && (
@@ -1392,7 +2075,7 @@ export default function App() {
                 </section>
               )}
 
-              {group.expenses.length === 0 ? (
+              {activeRecords(group.expenses).length === 0 ? (
                 <section className="card empty-state">
                   <div className="empty-icon">🧾</div>
                   <h3>The ledger is clean</h3>
@@ -1410,7 +2093,7 @@ export default function App() {
               ) : (
                 <section className="card">
                   <h3>{t('recent')}</h3>
-                  {[...group.expenses].reverse().map((e) => (
+                  {[...activeRecords(group.expenses)].reverse().map((e) => (
                     <ExpenseRow key={e.id} {...expenseRowProps(e)} />
                   ))}
                 </section>
@@ -1475,31 +2158,31 @@ export default function App() {
           )}
 
           {groupSeg === 'analytics' && (
-            <section className="card">
-              <h3>{t('categoryWise')}</h3>
-              {group.expenses.length === 0
-                ? <p className="muted">No expenses yet — add the first one and analytics will appear automatically.</p>
-                : categoryTotals(group.expenses).map((c) => (
-                  <div className="row" key={c.category}>
-                    <span>{categoryLabel(c.category)}</span><strong>{formatINR(c.totalPaise)}</strong>
-                  </div>
-                ))}
-              <div className="row">
-                <span>Spent this month</span><strong>{formatINR(groupMonthSpent)}</strong>
-              </div>
-              {!isSolo && <h3 style={{ marginTop: 20 }}>Member balances</h3>}
-              {!isSolo && group.members.map((m) => (
-                <div className="row" key={m.id}>
-                  <span><Avatar name={m.name} size={28} /> {m.name}</span>
-                  <strong className={(balances[m.id] ?? 0) >= 0 ? 'pos' : 'neg'}>
-                    {formatINR(balances[m.id] ?? 0)}
-                  </strong>
-                </div>
-              ))}
-              <button className="ghost wide" onClick={() => exportCsv()}>{t('csvExport')}</button>
-              <button className="ghost wide" onClick={() => exportExcel()}>📗 Excel Export (.xls)</button>
-              <button className="ghost wide" onClick={exportPdf}>{t('pdfExport')}</button>
-            </section>
+            <AnalyticsDashboard
+              key={group.id} group={group} isPersonal={isPersonal} isSolo={isSolo} t={t}
+              meId={state.me.id} nameOf={nameOf}
+              onBudgetChange={(fn) => { if (isPersonal) updateGroup(fn); }}
+              onArchiveChange={(fn) => { if (!isPersonal) updateGroup(fn); }}
+              onDownload={download}
+              onRollover={(backup) => {
+                // Guided rollover (Phase F): freeze this group read-only,
+                // open a fresh group with the same members. The verified
+                // archive backup was downloaded before confirmation.
+                const { archivedGroup, newGroup } = rolloverGroup(group, {
+                  newGroupId: uid(), code: inviteCode(), backup, byId: state.me.id,
+                });
+                setState((st) => ({
+                  ...st,
+                  groups: [...st.groups.map((g) => (g.id === group.id
+                    ? { ...archivedGroup, updatedAt: Date.now() } : g)), newGroup],
+                  activeGroupId: newGroup.id,
+                }));
+                setGroupSeg('expenses');
+              }}
+              onExportCsv={() => exportCsv()}
+              onExportExcel={() => exportExcel()}
+              onExportPdf={exportPdf}
+            />
           )}
 
           {groupSeg === 'trip' && (
@@ -1521,7 +2204,11 @@ export default function App() {
             key={`${group.id}-${prefill?.desc ?? ''}`}
             members={group.members} meId={state.me.id} t={t} prefill={prefill}
             onSave={(expense) => {
-              updateGroup((g) => ({ ...g, expenses: [...g.expenses, expense] }));
+              // Soft near-duplicate warning — never auto-block.
+              const dup = findNearDuplicateExpense(group.expenses, expense);
+              if (dup && !window.confirm(
+                `This looks like the expense "${dup.desc}" (${formatINR(dup.amountPaise)}) added just now. Add it again anyway?`)) return;
+              updateGroup((g) => ({ ...g, expenses: insertRecordOnce(g.expenses, expense) }));
               playSound();
               setPrefill(null); setTab('groups'); setView('group'); setGroupSeg('expenses');
             }}
@@ -1543,26 +2230,36 @@ export default function App() {
                   ...g, members: g.members.map((m) => (m.id === p.toId ? { ...m, upiId } : m)),
                 }))}
                 onDone={(amountPaise) => {
+                  const record = { id: uid(), fromId: p.fromId, toId: p.toId, amountPaise, createdAt: Date.now() };
+                  const dup = findNearDuplicateSettlement(group.settlements, record);
+                  if (dup && !window.confirm(
+                    `A settlement of ${formatINR(amountPaise)} between the same members was recorded just now. Record it again anyway?`)) return;
                   updateGroup((g) => ({
                     ...g,
-                    settlements: [...g.settlements, { id: uid(), fromId: p.fromId, toId: p.toId, amountPaise, createdAt: Date.now() }],
+                    settlements: insertRecordOnce(g.settlements, record),
                   }));
                   playSound();
                 }}
               />
             ))}
           </section>
-          {group.settlements.length > 0 && (
+          {activeRecords(group.settlements).length > 0 && (
             <section className="card">
               <h3>{t('settleHistory')}</h3>
-              {[...group.settlements].reverse().map((st) => (
+              {[...activeRecords(group.settlements)].reverse().map((st) => (
                 <div className="row" key={st.id}>
                   <span>{nameOf(st.fromId)} → {nameOf(st.toId)}</span>
                   <span>
                     <strong>{formatINR(st.amountPaise)}</strong>{' '}
-                    <button className="ghost small" onClick={() => updateGroup((g) => ({
-                      ...g, settlements: g.settlements.filter((x) => x.id !== st.id),
-                    }))}>Undo</button>
+                    <button className="ghost small" onClick={() => {
+                      if (archivedGuard(st)) return;
+                      updateGroup((g) => ({
+                        ...g, settlements: g.settlements.map((x) => (x.id === st.id
+                          ? tombstoneRecord(x, Date.now(), state.me.id) : x)),
+                      }));
+                      setUndoInfo({ groupId: group.id, kind: 'settlement', id: st.id,
+                        label: `Settlement of ${formatINR(st.amountPaise)} deleted.` });
+                    }}>Delete</button>
                   </span>
                 </div>
               ))}
@@ -1690,6 +2387,40 @@ export default function App() {
             ))}
           </section>
 
+          <p className="eyebrow">SMART SETTLEMENT REMINDERS</p>
+          <section className="card">
+            <div className="row">
+              <span>🔔 Monthly settlement reminders<br />
+                <span className="muted small">Shown inside the app when you open it — no
+                  background notifications, no battery drain. Personal Expenses are never included.</span></span>
+              <Toggle on={reminderSettings.enabled}
+                onChange={(v) => setSettings({
+                  settlementReminders: { ...reminderSettings, enabled: v },
+                })} />
+            </div>
+            <div className="row">
+              <span>📅 Reminder day<br />
+                <span className="muted small">
+                  {reminderSettings.enabled
+                    ? `Next reminder: ${nextReminderDate(today, reminderSettings.day)
+                      .toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })}`
+                    : 'Reminders are off'}
+                </span></span>
+              <select className="lang-select" aria-label="Reminder day of month"
+                value={reminderSettings.day} disabled={!reminderSettings.enabled}
+                onChange={(e) => setSettings({
+                  settlementReminders: { ...reminderSettings, day: Number(e.target.value) },
+                })}>
+                {Array.from({ length: 31 }, (_, i) => i + 1).map((d) => (
+                  <option key={d} value={d}>{d}{d === 1 ? 'st' : d === 2 ? 'nd' : d === 3 ? 'rd' : 'th'}</option>
+                ))}
+              </select>
+            </div>
+            <p className="muted small">Only unpaid or partially paid settlements are reminded.
+              Dismissing a reminder snoozes it until next month. Days 29–31 fall on the
+              last day of shorter months.</p>
+          </section>
+
           <p className="eyebrow">PAYMENTS</p>
           <section className="card">
             <strong>📷 UPI ID</strong>
@@ -1709,6 +2440,30 @@ export default function App() {
                 <span className="muted small">Send accounts/standings on WhatsApp</span></span>
               <span>›</span>
             </button>
+          </section>
+
+          <p className="eyebrow">STORAGE &amp; ARCHIVE</p>
+          <section className="card">
+            <p className="muted small">Estimated size of each shared group on this phone
+              (Firestore allows 1 MiB per group; RoomMate warns at ~950 KB).
+              Tap a group to archive old months safely — archiving never deletes
+              history. Personal Expenses are always separate.</p>
+            {storageRows.length === 0 && <p className="muted">No shared groups yet.</p>}
+            {storageRows.map(({ group: g, status }) => (
+              <button className="settings-row" key={g.id}
+                onClick={() => openGroup(g.id, 'analytics')}>
+                <span>🗄️ {g.name}<br />
+                  <span className="muted small">
+                    {status.percentOfLimit}% of 1 MiB · {status.level === 'ok' ? 'healthy'
+                      : status.level === 'notice' ? 'growing — archive soon'
+                        : 'near limit — archive now'}
+                    {g.archivedAt ? ' · frozen read-only (rollover)' : ''}
+                    {g.archivedThrough && !g.archivedAt
+                      ? ` · archived up to ${periodLabel(g.archivedThrough)}` : ''}
+                  </span></span>
+                <strong>{status.sizeText} ›</strong>
+              </button>
+            ))}
           </section>
 
           <p className="eyebrow">DATA</p>
@@ -1755,7 +2510,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.8.1</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.9.0</span></span><span>›</span>
             </button>
           </section>
 
@@ -1763,7 +2518,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.8.1</p>
+            <p className="muted">Split Expenses · Version 1.9.0</p>
             <p>A simple app for splitting expenses between roommates,
               friends and family — create a group, add expenses, see who
               pays whom and how much, and settle up with UPI.</p>
@@ -1791,7 +2546,7 @@ export default function App() {
               }
             }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="developer-credit">RoomMate 1.8.1 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
+          <p className="developer-credit">RoomMate 1.9.0 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 
@@ -2390,6 +3145,7 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
   const [custom, setCustom] = useState({});
   const [items, setItems] = useState([{ id: uid(), name: '', amount: '', memberIds: members.map((m) => m.id) }]);
   const [receipt, setReceipt] = useState('');
+  const [saving, setSaving] = useState(false);
   const [receiptMsg, setReceiptMsg] = useState('');
   const attachReceipt = async (file) => {
     if (!file) return;
@@ -2640,13 +3396,18 @@ function AddExpense({ members, meId, t, onSave, prefill }) {
         {ready && !solo && splitType === 'equal' && (
           <p className="muted">Each person's share: {formatINR(Math.round(amountPaise / participants.length))}</p>
         )}
-        <button className="primary wide" disabled={!ready} onClick={() => onSave({
+        <button className="primary wide" disabled={!ready || saving} onClick={() => {
+          if (saving) return; // double-submit protection
+          setSaving(true);
+          onSave({
           id: uid(), desc: desc.trim(), category, payerId, amountPaise, splitType, shares,
           items: splitType === 'items' ? itemData : undefined,
           receipt: receipt || undefined,
           hasReceipt: Boolean(receipt),
           comments: [], createdAt: Date.now(),
-        })}>{t('save')}</button>
+          });
+          setSaving(false);
+        }}>{saving ? 'Saving…' : t('save')}</button>
       </section>
     </main>
   );
@@ -3090,6 +3851,7 @@ function SettleRow({ payment, fromName, toName, toUpi, onUpiSave, onDone }) {
   useEffect(() => { setUpi(toUpi); }, [toUpi]);
   const [partial, setPartial] = useState('');
   const [showQr, setShowQr] = useState(false);
+  const [marking, setMarking] = useState(false);
   const payAmount = partial ? Math.min(toPaiseSafe(partial), payment.amountPaise) : payment.amountPaise;
   return (
     <div className="settle-row">
@@ -3109,7 +3871,10 @@ function SettleRow({ payment, fromName, toName, toUpi, onUpiSave, onDone }) {
           href={upi.trim() ? upiLink({ upiId: upi.trim(), name: toName, amountPaise: payAmount }) : undefined}>
           Pay {formatINR(payAmount)} with UPI
         </a>
-        <button className="ghost" disabled={payAmount <= 0} onClick={() => onDone(payAmount)}>Mark as paid</button>
+        <button className="ghost" disabled={payAmount <= 0 || marking} onClick={() => {
+          if (marking) return; setMarking(true); onDone(payAmount);
+          setTimeout(() => setMarking(false), 1500);
+        }}>{marking ? 'Saving…' : 'Mark as paid'}</button>
       </div>
       {upi.trim() && (
         <div className="row">

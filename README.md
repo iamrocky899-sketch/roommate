@@ -50,7 +50,19 @@ MIT — free to use, modify and share. Just keep the license notice.
 
 ---
 
-## What is built so far (v1.6.2)
+## What is built so far (v1.9.0)
+
+- **v1.9.0 Professional Improvement & Stability Upgrade**: revision-checked
+  writes + per-record merge (simultaneous edits no longer overwrite),
+  tombstone + Undo delete, duplicate protection, Monthly Financial
+  Dashboard (month selector, rent/food/grocery, member-wise, previous-month
+  comparison), Personal Expense Budget (overall + category, 75%/100%
+  in-app warnings, monthly history), Smart Settlement Reminders (default
+  1st of month, customizable, in-app only, WhatsApp/Settle actions),
+  Storage Monitoring & Safe Archiving (950 KB warning, verified backup
+  before archive, read-only history, restore, guided rollover).
+  105 automated tests. See CHANGELOG.md.
+
 
 - Welcome/login opening screen (TRACK · SPLIT · SETTLE): sign in with Google or email+password, or continue without signing in; straight to Home after sign-in, Create/Join Group from Home. Email/password sign-in needs the Email/Password provider enabled in Firebase Console (Authentication -> Sign-in method).
 
@@ -200,10 +212,11 @@ sync and backup work unchanged. The web version keeps the popup flow.
 Firebase Console setup (project `roommate-98e3a`) — **done in v1.8.1**: Android app registered, `google-services.json` in `android/app/`, web client ID configured in `capacitor.config.json` and `strings.xml`. For reference, the one-time steps were:
 
 1. **Add app → Android**, package name `com.roommate.app`.
-2. Add the signing certificate fingerprints (debug keystore used for
-   the shared APK):
-   - SHA-1: `9E:58:80:21:2F:B4:A8:4D:C4:93:B4:37:1E:20:93:9C:31:E9:0F:47`
-   - SHA-256: `46:A5:DF:2A:6D:98:63:64:A5:84:F5:62:B3:6B:08:FC:D4:9A:57:47:46:76:C7:B7:FB:B7:39:A8:5B:9F:C8:53`
+2. Add the signing certificate fingerprints. Since v1.9.0 the shared
+   APK uses the permanent app-signing key (see `SIGNING.md` for the
+   full architecture, fingerprints, Firebase steps and migration):
+   - SHA-1: `88:A0:63:4F:F4:BB:3C:F0:C2:49:8E:D7:44:11:CF:7A:76:45:87:0D`
+   - SHA-256: `FA:46:90:F6:8B:22:58:77:B0:6F:F2:CC:AA:7D:A2:29:1A:C7:46:FD:CC:24:DF:81:A4:B5:CF:70:52:28:C3:1E`
 3. Download `google-services.json` and put it in `android/app/`
    (build picks it up automatically; not required to compile).
 4. From that file, take the **web client ID** (`oauth_client` with

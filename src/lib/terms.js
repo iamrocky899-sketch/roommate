@@ -4,7 +4,7 @@
 export const TERMS_META = {
   title: 'RoomMate — Terms & Conditions',
   effectiveDate: '12 December 2026',
-  version: '1.8.1',
+  version: '1.9.0',
   developer: 'Rakibul Islam (Rocky)',
   contact: 'https://github.com/iamrocky899-sketch/roommate',
 };

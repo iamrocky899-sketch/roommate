@@ -626,3 +626,163 @@ h4 { margin: 18px 0 6px; }
   box-shadow: 0 6px 16px rgba(24, 18, 54, 0.45);
 }
 .split-slider:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* ---- Monthly Financial Dashboard (Phase C) ---- */
+.dash-hero {
+  background: linear-gradient(150deg, var(--peach-2), var(--peach) 78%);
+  color: var(--peach-text);
+}
+.dash-hero .hero-label, .dash-hero-sub, .dash-note { color: rgba(58, 44, 79, 0.78); }
+.dash-head {
+  display: flex; justify-content: space-between; align-items: center;
+  gap: 12px; flex-wrap: wrap; margin-bottom: 14px;
+}
+.dash-head h3 { margin: 0; }
+.dash-month-picker { display: flex; align-items: center; gap: 8px; }
+.dash-month-picker .icon-btn {
+  width: 38px; height: 38px; background: rgba(58, 44, 79, 0.12);
+  border-color: rgba(58, 44, 79, 0.2); color: var(--peach-text); font-size: 22px;
+}
+.dash-month-picker .icon-btn:disabled { opacity: 0.35; cursor: not-allowed; }
+.dash-month-picker input[type='month'] {
+  margin: 0; width: auto; padding: 9px 12px; border-radius: 999px;
+  background: rgba(255, 250, 242, 0.75); color: var(--peach-text);
+  border: 1px solid rgba(58, 44, 79, 0.2); font-weight: 700;
+}
+.dash-total { margin: 4px 0 2px; font-size: clamp(36px, 10vw, 50px); letter-spacing: -0.02em; }
+.dash-hero-sub { margin: 0 0 18px; font-size: 14px; font-weight: 600; }
+.dash-stats {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px;
+}
+.dash-stat {
+  display: flex; flex-direction: column; gap: 3px;
+  background: rgba(255, 250, 242, 0.62); border: 1px solid rgba(58, 44, 79, 0.14);
+  border-radius: 20px; padding: 14px 16px;
+}
+.dash-stat-label { font-size: 12px; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; opacity: 0.72; }
+.dash-stat-value { font-size: 22px; letter-spacing: -0.01em; }
+.dash-stat-sub { font-size: 12.5px; opacity: 0.78; line-height: 1.45; }
+.dash-note { margin: 14px 2px 0; font-size: 12.5px; line-height: 1.5; }
+.dash-compare { display: flex; flex-direction: column; align-items: flex-end; gap: 2px; text-align: right; }
+.dash-bar-row { padding: 10px 0 4px; border-bottom: 1px solid var(--border); }
+.dash-bar-row:last-child { border-bottom: none; }
+.dash-bar-head {
+  display: flex; justify-content: space-between; align-items: center; gap: 12px;
+}
+.dash-bar-track {
+  height: 12px; margin: 9px 0 8px; border-radius: 999px; overflow: hidden;
+  background: rgba(253, 246, 236, 0.16);
+}
+:root[data-theme='light'] .dash-bar-track { background: rgba(46, 41, 82, 0.12); }
+.dash-bar-fill {
+  height: 100%; border-radius: 999px; min-width: 0;
+  transition: width 0.45s ease;
+}
+.dash-bar-fill.tone-0 { background: linear-gradient(90deg, #a8c8f0, #6d9fe0); }
+.dash-bar-fill.tone-1 { background: linear-gradient(90deg, #c4a8f0, #9a72e0); }
+.dash-bar-fill.tone-2 { background: linear-gradient(90deg, #f2a8a0, #e07a6d); }
+.dash-bar-fill.tone-3 { background: linear-gradient(90deg, var(--peach), #e89b5a); }
+.dash-member-sub { margin: 0 0 6px; }
+@media (prefers-reduced-motion: reduce) {
+  .dash-bar-fill { transition: none; }
+}
+@media (max-width: 420px) {
+  .dash-stats { grid-template-columns: 1fr 1fr; }
+  .dash-head { flex-direction: column; align-items: flex-start; }
+}
+
+/* ---- Personal Expense Budget (Phase E) ---- */
+.budget-card h3 { margin-top: 0; }
+.budget-summary {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin: 14px 0 4px;
+}
+.budget-summary > div { display: flex; flex-direction: column; gap: 3px; }
+.budget-big { font-size: clamp(19px, 5.5vw, 25px); letter-spacing: -0.01em; }
+.budget-fill.level-normal, .budget-fill.level-none {
+  background: linear-gradient(90deg, var(--accent-3), var(--peach));
+}
+.budget-fill.level-warning { background: linear-gradient(90deg, #f6c48b, #f59e0b); }
+.budget-fill.level-exceeded { background: linear-gradient(90deg, #f59e0b, #ef4444); }
+.budget-chip {
+  display: inline-block; padding: 2px 9px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 800; vertical-align: middle;
+}
+.budget-chip.warning { background: rgba(245, 158, 11, 0.2); color: #f5b04c; }
+.budget-chip.exceeded { background: rgba(239, 68, 68, 0.18); color: var(--danger); }
+:root[data-theme='light'] .budget-chip.warning { color: #b45309; }
+.budget-warn-text { color: #f5b04c; font-weight: 700; }
+:root[data-theme='light'] .budget-warn-text { color: #b45309; }
+.budget-alert {
+  border-radius: 16px; padding: 12px 16px; font-weight: 600; line-height: 1.5;
+}
+.budget-alert.warning {
+  background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(245, 158, 11, 0.5);
+}
+.budget-alert.exceeded {
+  background: rgba(239, 68, 68, 0.14); border: 1px solid rgba(239, 68, 68, 0.5);
+}
+.budget-edit-row { display: flex; gap: 10px; align-items: stretch; margin-top: 12px; }
+.budget-edit-row input { margin-top: 0; flex: 1; min-width: 0; }
+.budget-edit-row.small-row { margin: 4px 0 10px; }
+.budget-edit-row.small-row input { padding: 9px 12px; font-size: 14px; }
+.budget-subhead { margin: 22px 0 4px; font-size: 17px; }
+.budget-history-row { align-items: flex-start; }
+@media (prefers-reduced-motion: reduce) {
+  .budget-fill { transition: none; }
+}
+@media (max-width: 420px) {
+  .budget-summary { grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .budget-edit-row { flex-wrap: wrap; }
+}
+
+/* Smart Settlement Reminders (Phase D) */
+.reminder-card {
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: linear-gradient(160deg, var(--card), rgba(245, 158, 11, 0.08));
+}
+.reminder-sub { margin-top: 0; }
+.reminder-row {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  border-bottom: 1px solid var(--border); padding: 12px 0; font-size: 15px;
+}
+.reminder-row:last-child { border-bottom: none; }
+.reminder-actions {
+  display: flex; flex-direction: column; align-items: flex-end; gap: 6px; flex: none;
+}
+.reminder-btns { display: flex; gap: 6px; align-items: center; }
+@media (max-width: 420px) {
+  .reminder-row { flex-wrap: wrap; }
+  .reminder-actions { flex-direction: row; align-items: center; margin-left: auto; }
+}
+
+/* Storage Monitoring & Safe Archiving (Phase F) */
+.storage-card h3 { margin-top: 0; }
+.storage-size { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+.storage-size strong { font-size: 22px; letter-spacing: -0.01em; }
+.storage-chip {
+  display: inline-block; padding: 2px 9px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 800;
+}
+.storage-chip.level-ok { background: rgba(74, 222, 128, 0.16); color: #4ade80; }
+.storage-chip.level-notice { background: rgba(245, 158, 11, 0.18); color: #f5b04c; }
+.storage-chip.level-warning { background: rgba(245, 158, 11, 0.24); color: #f59e0b; }
+.storage-chip.level-critical { background: rgba(239, 68, 68, 0.2); color: var(--danger); }
+:root[data-theme='light'] .storage-chip.level-ok { color: #15803d; }
+:root[data-theme='light'] .storage-chip.level-notice,
+:root[data-theme='light'] .storage-chip.level-warning { color: #b45309; }
+.storage-fill.level-ok { background: linear-gradient(90deg, var(--accent-3), var(--peach)); }
+.storage-fill.level-notice { background: linear-gradient(90deg, #f6c48b, #f59e0b); }
+.storage-fill.level-warning { background: linear-gradient(90deg, #f59e0b, #f97316); }
+.storage-fill.level-critical { background: linear-gradient(90deg, #f97316, #ef4444); }
+.storage-recommend { font-weight: 600; line-height: 1.5; }
+.storage-alert {
+  border-radius: 16px; padding: 12px 16px; font-weight: 600; line-height: 1.5;
+  background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45);
+}
+.storage-warning-card {
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  background: linear-gradient(160deg, var(--card), rgba(245, 158, 11, 0.1));
+}
+@media (prefers-reduced-motion: reduce) {
+  .storage-fill { transition: none; }
+}

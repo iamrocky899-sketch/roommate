@@ -73,10 +73,10 @@ test('merge keeps the newer copy per group and never loses newer data', () => {
   const backup = makeAccountBackup(remote, { uid: 'uid1', now: 1000 });
   const merged = mergeAccountBackup(local, backup, { uid: 'uid1' });
   const byId = Object.fromEntries(merged.groups.map((g) => [g.id, g]));
-  assert.deepEqual(byId.g1.expenses.map((e) => e.id), ['e-new']);
+  assert.deepEqual(byId.g1.expenses.map((e) => e.id).sort(), ['e-new', 'e-old']); // Phase B per-record merge: both survive
   assert.deepEqual(byId.g2.expenses.map((e) => e.id), ['e2']);
   assert.ok(byId.g3);
-  assert.deepEqual(byId.personal1.expenses.map((e) => e.id), ['p-new']);
+  assert.deepEqual(byId.personal1.expenses.map((e) => e.id).sort(), ['p-new', 'p-old']);
   assert.equal(byId.personal1.personal, true);
   assert.equal(merged.settings.appearance, 'dark'); // newer settings win
   // Personal never mixes into group totals.

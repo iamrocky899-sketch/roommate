@@ -109,12 +109,14 @@ export function splitPercent(totalPaise, entries) {
 export function computeBalances(memberIds, expenses, settlements) {
   const bal = Object.fromEntries(memberIds.map((id) => [id, 0]));
   for (const exp of expenses) {
+    if (exp.deletedAt) continue; // tombstoned: history kept, balance ignores
     bal[exp.payerId] = (bal[exp.payerId] ?? 0) + exp.amountPaise;
     for (const s of exp.shares) {
       bal[s.memberId] = (bal[s.memberId] ?? 0) - s.sharePaise;
     }
   }
   for (const st of settlements) {
+    if (st.deletedAt) continue;
     bal[st.fromId] = (bal[st.fromId] ?? 0) + st.amountPaise;
     bal[st.toId] = (bal[st.toId] ?? 0) - st.amountPaise;
   }
@@ -174,6 +176,7 @@ export function inviteCode() {
 export function categoryTotals(expenses) {
   const totals = {};
   for (const e of expenses) {
+    if (e.deletedAt) continue;
     totals[e.category] = (totals[e.category] ?? 0) + e.amountPaise;
   }
   return Object.entries(totals)
@@ -188,7 +191,7 @@ function csvCell(value) {
 
 // Expenses as CSV text (Excel/Sheets ready). Amounts in rupees.
 export function expensesToCsv(expenses, nameOf) {
-  const header = 'Date,Description,Category,Paid By,Amount (INR),Split Type,Shares';
+  const header = 'Date,Description,Category,Paid By,Amount (INR),Split Type,Shares,Status';
   const lines = expenses.map((e) => {
     const shares = e.shares
       .map((s) => `${nameOf(s.memberId)}: ${(s.sharePaise / 100).toFixed(2)}`)
@@ -201,6 +204,7 @@ export function expensesToCsv(expenses, nameOf) {
       (e.amountPaise / 100).toFixed(2),
       e.splitType ?? 'equal',
       shares,
+      e.deletedAt ? 'Deleted' : 'Active',
     ]
       .map(csvCell)
       .join(',');
@@ -238,6 +242,7 @@ export function computeAwards(expenses) {
   const treats = {};
   let biggest = null;
   for (const e of expenses) {
+    if (e.deletedAt) continue;
     paid[e.payerId] = (paid[e.payerId] ?? 0) + e.amountPaise;
     if (e.splitType === 'treat') treats[e.payerId] = (treats[e.payerId] ?? 0) + e.amountPaise;
     if (!biggest || e.amountPaise > biggest.amountPaise) biggest = e;
