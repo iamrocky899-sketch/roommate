@@ -27,7 +27,7 @@ import {
 import {
   initializeFirestore, getFirestore, persistentLocalCache,
   doc, setDoc, getDoc, getDocs, updateDoc, deleteDoc, arrayUnion,
-  collection, query, where, onSnapshot,
+  collection, query, where, onSnapshot, enableNetwork, disableNetwork,
 } from 'firebase/firestore';
 import { firebaseConfig } from './firebaseConfig.js';
 import { expenseForCloud, receiptTooLarge } from './receipts.js';
@@ -51,6 +51,14 @@ function ensure() {
   }
   // Complete a redirect sign-in if we just came back from one.
   getRedirectResult(auth).catch(() => {});
+}
+
+// Battery: Firestore network is switched off while the app is in the
+// background (no listeners/polling draining battery), back on when the
+// app is opened again. Writes made offline queue in the local cache.
+export async function setCloudNetwork(on) {
+  ensure();
+  try { await (on ? enableNetwork(db) : disableNetwork(db)); } catch { /* ignore */ }
 }
 
 export function onAuth(cb) {

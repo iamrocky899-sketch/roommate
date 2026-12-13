@@ -50,7 +50,7 @@ MIT — free to use, modify and share. Just keep the license notice.
 
 ---
 
-## What is built so far (v1.6.0)
+## What is built so far (v1.6.1)
 
 - Welcome/login opening screen (TRACK · SPLIT · SETTLE): sign in with Google or email+password, or continue without signing in; straight to Home after sign-in, Create/Join Group from Home. Email/password sign-in needs the Email/Password provider enabled in Firebase Console (Authentication -> Sign-in method).
 
@@ -159,7 +159,7 @@ automatically after sign-in. Deleting an expense also deletes its
 cloud receipt. Note: the updated `firestore.rules` must be **Published**
 again in the Firebase Console for this to work.
 
-## 💾 Automatic account backup & restore (v1.6.0)
+## 💾 Automatic account backup & restore (v1.6.1)
 
 While signed in (Google or email), the whole app — shared groups,
 **Personal Expenses (always separate, never mixed with groups)** and

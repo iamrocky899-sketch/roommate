@@ -18,7 +18,7 @@ import { TERMS_META, TERMS_SUMMARY, TERMS_SECTIONS } from './lib/terms.js';
 import { APP_ICON } from './lib/icon.js';
 import { authErrorMessage } from './lib/authMessages.js';
 import { makeAccountBackup, mergeAccountBackup, isEmptyState } from './lib/backup.js';
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.6.1';
 import QRCode from 'qrcode';
 import {
   mergeReceiptsIntoGroup, pendingReceipts, dataUrlBytes, RECEIPT_TARGET_BYTES,
@@ -166,6 +166,13 @@ export default function App() {
   const stateRef = useRef(state);
   stateRef.current = state;
   const [backupInfo, setBackupInfo] = useState({ lastAt: 0, busy: false, error: '' });
+  // Battery: nothing runs in the background. Listeners/network pause
+  // when the app is hidden; backup flushes instantly before that.
+  const [appVisible, setAppVisible] = useState(
+    typeof document === 'undefined' || document.visibilityState !== 'hidden');
+  const [backupReadyUid, setBackupReadyUid] = useState(null);
+  const restoredRef = useRef(false);
+  const flushBackupRef = useRef(null);
   const syncedRef = useRef(new Map()); // groupId -> JSON last synced
   const backupHashRef = useRef(''); // snapshot JSON last backed up
   const backupReadyRef = useRef(null); // uid whose restore check finished
@@ -220,7 +227,7 @@ export default function App() {
     try { await cloudRef.current?.signOutCloud(); } catch { /* ignore */ }
     localStorage.removeItem('roommate-cloud');
     setCloudUser(null); setSyncMsg('');
-    backupReadyRef.current = null; backupHashRef.current = '';
+    backupReadyRef.current = null; backupHashRef.current = ''; setBackupReadyUid(null);
     setBackupInfo({ lastAt: 0, busy: false, error: '' });
     setView(null); setTab('home'); setShowWelcome(true);
   };
@@ -232,7 +239,6 @@ export default function App() {
   useEffect(() => {
     if (!cloudUser) return undefined;
     setShowWelcome(false);
-    let unwatch = null;
     let cancelled = false;
     (async () => {
       try {
@@ -295,7 +301,8 @@ export default function App() {
         try { localStorage.removeItem(DELETED_RECEIPTS_KEY); } catch { /* ignore */ }
         // Initial account backup of the merged state; from here the
         // auto-backup effect keeps it current on every change.
-        backupReadyRef.current = cloudUser.uid;
+        backupReadyRef.current = cloudUser.uid; setBackupReadyUid(cloudUser.uid);
+        restoredRef.current = restored;
         try {
           const saved = await cloud.uploadAccountBackup(cur, cloudUser, APP_VERSION);
           backupHashRef.current = JSON.stringify(
@@ -307,41 +314,95 @@ export default function App() {
               ? err.message
               : 'Automatic backup could not save yet — please check your internet or the Firestore rules.' }));
         }
-        if (cancelled) return;
-        unwatch = cloud.watchGroups(cloudUser.uid, (remote) => {
-          remote.forEach((g) => syncedRef.current.set(g.id, JSON.stringify(g)));
-          setState((st) => {
-            const deleted = new Set(st.deletedGroupIds ?? []);
-            const groups = cloud.mergeGroups(st.groups, remote.filter((g) => !deleted.has(g.id)));
-            const activeGroupId = groups.some((g) => g.id === st.activeGroupId)
-              ? st.activeGroupId : groups[0]?.id ?? st.activeGroupId;
-            let me = st.me;
-            if (me && !groups.some((g) => g.members.some((m) => m.id === me.id))) {
-              const mine = groups.flatMap((g) => g.members)
-                .find((m) => m.uid === cloudUser.uid);
-              if (mine) me = { ...me, id: mine.id, name: mine.name || me.name, upiId: mine.upiId ?? me.upiId };
-            }
-            return { ...st, me, groups, activeGroupId };
-          });
-          setSyncMsg(restored
-            ? '☁️ Welcome back — your backup was restored to this phone, and live sync is on.'
-            : '☁️ Live sync is on — everyone sees the same accounts on their phone.');
-        }, () => setSyncMsg('⚠️ Sync stopped — please check whether the Firestore rules are published.'));
       } catch {
         if (!cancelled) setSyncMsg('⚠️ Sync failed — please check your internet or the Firestore rules.');
       }
     })();
-    return () => { cancelled = true; unwatch?.(); };
+    return () => { cancelled = true; };
   }, [cloudUser]);
+
+
+  // Live group listener — ONLY while the app is open/visible (battery).
+  // Hidden/closed app = unsubscribed; reopening resubscribes and the
+  // first snapshot brings everything up to date.
+  useEffect(() => {
+    if (!cloudUser || !appVisible || backupReadyUid !== cloudUser.uid) return undefined;
+    let unwatch = null; let dead = false;
+    loadCloud().then((cloud) => {
+      if (dead) return;
+      cloudRef.current = cloud;
+      cloud.setCloudNetwork(true);
+      unwatch = cloud.watchGroups(cloudUser.uid, (remote) => {
+        remote.forEach((g) => syncedRef.current.set(g.id, JSON.stringify(g)));
+        setState((st) => {
+          const deleted = new Set(st.deletedGroupIds ?? []);
+          const groups = cloud.mergeGroups(st.groups, remote.filter((g) => !deleted.has(g.id)));
+          const activeGroupId = groups.some((g) => g.id === st.activeGroupId)
+            ? st.activeGroupId : groups[0]?.id ?? st.activeGroupId;
+          let me = st.me;
+          if (me && !groups.some((g) => g.members.some((m) => m.id === me.id))) {
+            const mine = groups.flatMap((g) => g.members)
+              .find((m) => m.uid === cloudUser.uid);
+            if (mine) me = { ...me, id: mine.id, name: mine.name || me.name, upiId: mine.upiId ?? me.upiId };
+          }
+          return { ...st, me, groups, activeGroupId };
+        });
+        setSyncMsg(restoredRef.current
+          ? '☁️ Welcome back — your backup was restored to this phone, and live sync is on.'
+          : '☁️ Live sync is on — everyone sees the same accounts on their phone.');
+      }, () => setSyncMsg('⚠️ Sync stopped — please check whether the Firestore rules are published.'));
+    }).catch(() => {});
+    return () => { dead = true; unwatch?.(); };
+  }, [cloudUser, appVisible, backupReadyUid]);
+
+  // App open/close handling: on hide/pause, instantly flush the backup
+  // (last change saved before closing), then switch Firestore network
+  // off so nothing drains battery in the background. On show/resume,
+  // network back on + flush any pending backup once.
+  useEffect(() => {
+    const onVis = () => {
+      const visible = document.visibilityState !== 'hidden';
+      setAppVisible(visible);
+      if (!visible) {
+        // Save the last change first, then switch network off.
+        Promise.race([flushBackupRef.current?.() ?? Promise.resolve(),
+          new Promise((r) => setTimeout(r, 3000))])
+          .finally(() => cloudRef.current?.setCloudNetwork(false));
+      } else {
+        cloudRef.current?.setCloudNetwork(true);
+        flushBackupRef.current?.();
+      }
+    };
+    const onHide = () => { flushBackupRef.current?.(); };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('pagehide', onHide);
+    let capHandles = [];
+    try {
+      const CapApp = window.Capacitor?.Plugins?.App;
+      if (CapApp?.addListener) {
+        capHandles = [
+          CapApp.addListener('pause', () => { setAppVisible(false); Promise.race([flushBackupRef.current?.() ?? Promise.resolve(), new Promise((r) => setTimeout(r, 3000))]).finally(() => cloudRef.current?.setCloudNetwork(false)); }),
+          CapApp.addListener('resume', () => { setAppVisible(true); cloudRef.current?.setCloudNetwork(true); flushBackupRef.current?.(); }),
+        ];
+      }
+    } catch { /* web build: visibility events are enough */ }
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('pagehide', onHide);
+      capHandles.forEach((h) => { try { h?.remove?.(); } catch { /* ignore */ } });
+    };
+  }, []);
 
   // Automatic account backup: every change while signed in is saved
   // to users/{uid}/backup/main (debounced). Same account on another
   // phone restores groups + Personal Expenses + settings/profile.
   useEffect(() => {
-    if (!cloudUser || backupReadyRef.current !== cloudUser.uid) return undefined;
+    if (!cloudUser || !appVisible || backupReadyRef.current !== cloudUser.uid) return undefined;
     const hash = JSON.stringify(
       makeAccountBackup(state, { uid: cloudUser.uid, now: 0 }).state);
     if (hash === backupHashRef.current) return undefined;
+    // Instant backup while using the app: 1.2s only batches fast typing.
+    setBackupInfo((b) => ({ ...b, busy: true }));
     const timer = setTimeout(async () => {
       try {
         const cloud = cloudRef.current ?? await loadCloud();
@@ -357,9 +418,29 @@ export default function App() {
             ? err.message
             : 'Automatic backup could not save yet — it will retry on the next change.' }));
       }
-    }, 2500);
+    }, 1200);
     return () => clearTimeout(timer);
-  }, [state, cloudUser]);
+  }, [state, cloudUser, appVisible]);
+
+  // Flush a pending backup right now (app closing/hiding, or reopening).
+  flushBackupRef.current = () => {
+    if (!cloudUser || backupReadyRef.current !== cloudUser.uid) return Promise.resolve();
+    const hash = JSON.stringify(
+      makeAccountBackup(stateRef.current, { uid: cloudUser.uid, now: 0 }).state);
+    if (hash === backupHashRef.current) return Promise.resolve();
+    setBackupInfo((b) => ({ ...b, busy: true }));
+    return loadCloud().then(async (cloud) => {
+      cloudRef.current = cloud;
+      const cur = stateRef.current;
+      const saved = await cloud.uploadAccountBackup(cur, cloudUser, APP_VERSION);
+      backupHashRef.current = JSON.stringify(
+        makeAccountBackup(cur, { uid: cloudUser.uid, now: 0 }).state);
+      setBackupInfo({ lastAt: saved.updatedAt, busy: false, error: '' });
+    }).catch(() => {
+      setBackupInfo((b) => ({ ...b, busy: false,
+        error: 'Automatic backup could not save yet — it will retry when you open the app.' }));
+    });
+  };
 
   const backupNow = async () => {
     if (!cloudUser) return;
@@ -370,7 +451,7 @@ export default function App() {
       const saved = await cloud.uploadAccountBackup(stateRef.current, cloudUser, APP_VERSION);
       backupHashRef.current = JSON.stringify(
         makeAccountBackup(stateRef.current, { uid: cloudUser.uid, now: 0 }).state);
-      backupReadyRef.current = cloudUser.uid;
+      backupReadyRef.current = cloudUser.uid; setBackupReadyUid(cloudUser.uid);
       setBackupInfo({ lastAt: saved.updatedAt, busy: false, error: '' });
     } catch (err) {
       setBackupInfo((b) => ({ ...b, busy: false,
@@ -404,7 +485,7 @@ export default function App() {
       const saved = await cloud.uploadAccountBackup(merged, cloudUser, APP_VERSION);
       backupHashRef.current = JSON.stringify(
         makeAccountBackup(merged, { uid: cloudUser.uid, now: 0 }).state);
-      backupReadyRef.current = cloudUser.uid;
+      backupReadyRef.current = cloudUser.uid; setBackupReadyUid(cloudUser.uid);
       setBackupInfo({ lastAt: saved.updatedAt, busy: false, error: '' });
       setSyncMsg('☁️ Backup restored — groups, Personal Expenses and settings are back.');
     } catch {
@@ -415,7 +496,7 @@ export default function App() {
 
   // Debounced write-through: local group changes go to Firestore.
   useEffect(() => {
-    if (!cloudUser) return undefined;
+    if (!cloudUser || !appVisible) return undefined;
     const timer = setTimeout(() => {
       for (const g of state.groups) {
         const json = JSON.stringify(g);
@@ -428,13 +509,13 @@ export default function App() {
       }
     }, 800);
     return () => clearTimeout(timer);
-  }, [state.groups, cloudUser]);
+  }, [state.groups, cloudUser, appVisible]);
 
   // Shared receipts: upload any local receipt not yet in the cloud
   // (new expense, or pending from logged-out time). Group doc goes first
   // so Firestore rules can see our membership.
   useEffect(() => {
-    if (!cloudUser) return undefined;
+    if (!cloudUser || !appVisible) return undefined;
     const pending = pendingReceipts(state.groups, receiptSyncedRef.current);
     if (!pending.length) return undefined;
     let dead = false;
@@ -457,7 +538,7 @@ export default function App() {
       }
     })();
     return () => { dead = true; };
-  }, [state.groups, cloudUser]);
+  }, [state.groups, cloudUser, appVisible]);
 
   useEffect(() => {
     // Signed in: receipt photos live in the cloud and are re-fetched
@@ -512,7 +593,7 @@ export default function App() {
   // merge photos into local expenses (cached in localStorage via state).
   const activeGroupId = group?.id;
   useEffect(() => {
-    if (!cloudUser || !activeGroupId) return undefined;
+    if (!cloudUser || !activeGroupId || !appVisible) return undefined;
     let unwatch = null; let dead = false;
     loadCloud().then((cloud) => {
       if (dead) return;
@@ -535,7 +616,7 @@ export default function App() {
       }, () => setSyncMsg('⚠️ Receipt photos could not be loaded — please check whether the Firestore rules are published.'));
     }).catch(() => {});
     return () => { dead = true; unwatch?.(); };
-  }, [cloudUser, activeGroupId]);
+  }, [cloudUser, activeGroupId, appVisible]);
 
   const balances = useMemo(() => (group ? groupBalances(group) : {}), [group]);
   const payments = useMemo(() => simplifyDebts(balances), [balances]);
@@ -1397,7 +1478,7 @@ export default function App() {
                   <button className="ghost" onClick={handleSignOut}>Sign out</button>
                 </div>
                 <p className="muted">{syncMsg || '☁️ Live sync is on.'}</p>
-                <p className="muted">💾 <strong>Automatic backup is on</strong> for {cloudUser.email}.
+                <p className="muted">💾 <strong>Automatic backup is on</strong> for {cloudUser.email}. It saves instantly while you use the app and pauses when the app is closed, so it does not drain battery.
                   Your groups, Personal Expenses (always separate) and settings are
                   backed up to this account. Sign in with the same account on another
                   phone and everything is restored automatically.
@@ -1537,7 +1618,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.6.0</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.6.1</span></span><span>›</span>
             </button>
           </section>
 
@@ -1545,7 +1626,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.6.0</p>
+            <p className="muted">Split Expenses · Version 1.6.1</p>
             <p>A simple app for splitting expenses between roommates,
               friends and family — create a group, add expenses, see who
               pays whom and how much, and settle up with UPI.</p>
@@ -1573,7 +1654,7 @@ export default function App() {
               }
             }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="developer-credit">RoomMate 1.6.0 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
+          <p className="developer-credit">RoomMate 1.6.1 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 

@@ -332,7 +332,7 @@ button { font-family: inherit; cursor: pointer; }
 .chat-msg p { margin: 2px 0; }
 .celebration { text-align: center; }
 .confetti { font-size: 30px; display: flex; justify-content: center; gap: 10px; }
-.confetti span { display: inline-block; animation: confetti-bounce 0.9s ease-in-out infinite alternate; }
+.confetti span { display: inline-block; animation: confetti-bounce 0.9s ease-in-out 6 alternate; }
 @keyframes confetti-bounce { from { transform: translateY(0) rotate(-8deg); } to { transform: translateY(-14px) rotate(8deg); } }
 .about-card { text-align: center; }
 .about-icon { border-radius: 24px; }
@@ -478,3 +478,7 @@ h4 { margin: 18px 0 6px; }
   font: inherit; letter-spacing: inherit; padding: 6px 2px; cursor: pointer;
 }
 .welcome-footer .developer-credit { margin-top: 14px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .confetti span, .wheel.spinning { animation: none; }
+}
