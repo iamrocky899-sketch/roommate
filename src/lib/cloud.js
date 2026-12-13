@@ -11,6 +11,12 @@
 //                         photo (~90KB compressed), visible to all members,
 //                         no paid Firebase Storage needed
 //   inviteCodes/{code}    { groupId } — join lookup
+//   users/{uid}/backup/main
+//                         full account backup snapshot (shared groups +
+//                         separate Personal ledger + settings/profile),
+//                         auto-saved while signed in, auto-restored on
+//                         sign-in on a new phone. Only the owner uid
+//                         can read/write it (see firestore.rules).
 import { initializeApp } from 'firebase/app';
 import {
   getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect,
@@ -25,6 +31,9 @@ import {
 } from 'firebase/firestore';
 import { firebaseConfig } from './firebaseConfig.js';
 import { expenseForCloud, receiptTooLarge } from './receipts.js';
+import {
+  makeAccountBackup, parseAccountBackup, estimateBackupBytes, BACKUP_DOC_LIMIT_BYTES,
+} from './backup.js';
 
 let app = null;
 let auth = null;
@@ -148,7 +157,14 @@ export async function uploadGroup(group, uid) {
       + 'Please take a JSON backup from Settings, then start a fresh group for the new period.');
   }
   await setDoc(doc(db, 'groups', group.id), data);
-  if (group.code) {
+  if (group.personal) {
+    // Personal Expenses are private and solo: never publish an invite
+    // code for them, so nobody can ever join the personal ledger.
+    // (Also removes a code an older app version may have published.)
+    if (group.code) {
+      try { await deleteDoc(doc(db, 'inviteCodes', group.code)); } catch { /* none */ }
+    }
+  } else if (group.code) {
     await setDoc(doc(db, 'inviteCodes', group.code), { groupId: group.id });
   }
   return data;
@@ -265,4 +281,32 @@ export async function joinByCode(code, user, me) {
     await setDoc(doc(db, 'inviteCodes', group.code), { groupId: group.id });
   }
   return group;
+}
+
+// --- Automatic account backup & restore -----------------------------------
+// users/{uid}/backup/main — the whole app state for this account.
+// Signing in on another phone restores it; see lib/backup.js for the
+// merge rules (per-group newer-wins, personal always separate).
+export async function uploadAccountBackup(state, user, appVersion = '') {
+  ensure();
+  const data = makeAccountBackup(state, {
+    uid: user.uid,
+    email: user.email ?? '',
+    appVersion,
+    device: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 120) : '',
+  });
+  if (estimateBackupBytes(data) > BACKUP_DOC_LIMIT_BYTES) {
+    throw new Error('Your backup has grown too large for automatic cloud backup '
+      + '(over ~950 KB). Please download a backup file from Settings and save it '
+      + 'to Google Drive, then start a fresh group for the new period.');
+  }
+  await setDoc(doc(db, 'users', user.uid, 'backup', 'main'), data);
+  return data;
+}
+
+export async function fetchAccountBackup(uid) {
+  ensure();
+  const snap = await getDoc(doc(db, 'users', uid, 'backup', 'main'));
+  if (!snap.exists()) return null;
+  return parseAccountBackup(snap.data());
 }

@@ -46,6 +46,16 @@ service cloud.firestore {
       }
     }
 
+    // Automatic account backup: a user can read/write ONLY their own
+    // backup (users/{uid}/backup/main — groups, separate Personal
+    // ledger, settings/profile). Nobody else can ever see it.
+    match /users/{uid} {
+      allow read, write: if request.auth != null && request.auth.uid == uid;
+      match /backup/{docId} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+    }
+
     // Invite code lookup: a signed-in user may read a code (to join),
     // but only a member of that group may write/change the code.
     match /inviteCodes/{code} {

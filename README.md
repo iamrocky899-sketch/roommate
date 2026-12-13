@@ -50,7 +50,7 @@ MIT — free to use, modify and share. Just keep the license notice.
 
 ---
 
-## What is built so far (v1.5.2)
+## What is built so far (v1.6.0)
 
 - Welcome/login opening screen (TRACK · SPLIT · SETTLE): sign in with Google or email+password, or continue without signing in; straight to Home after sign-in, Create/Join Group from Home. Email/password sign-in needs the Email/Password provider enabled in Firebase Console (Authentication -> Sign-in method).
 
@@ -158,3 +158,27 @@ receipts**. Without sign-in the photo stays on the phone and uploads
 automatically after sign-in. Deleting an expense also deletes its
 cloud receipt. Note: the updated `firestore.rules` must be **Published**
 again in the Firebase Console for this to work.
+
+## 💾 Automatic account backup & restore (v1.6.0)
+
+While signed in (Google or email), the whole app — shared groups,
+**Personal Expenses (always separate, never mixed with groups)** and
+settings/profile — is backed up automatically on every change to
+`users/{uid}/backup/main` in Firestore (free Spark plan, ₹0). Only
+your own account can read or write your backup (enforced in
+`firestore.rules` — republish the rules after updating).
+
+- **New phone / app deleted:** sign in with the same account and
+  everything is restored automatically.
+- **Two phones with data:** groups merge per-group by last change, so
+  the newer copy always wins and nothing newer is lost.
+- Settings shows the backup account, last backed-up time, and
+  **Back up now** / **Restore from backup** buttons.
+- Receipt photos are not duplicated into the backup; shared photos
+  live in the group receipts collection and re-fetch on open.
+- A manual backup file is also available in Settings
+  (**Backup file for Google Drive**) — download it and save it to
+  your Google Drive; restore picks the file back from Drive.
+  Automatic backup directly into Google Drive would need extra
+  Google Drive permission from the user; the account cloud backup
+  above covers automatic restore without it.

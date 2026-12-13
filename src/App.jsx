@@ -17,6 +17,8 @@ import { makeT } from './lib/i18n.js';
 import { TERMS_META, TERMS_SUMMARY, TERMS_SECTIONS } from './lib/terms.js';
 import { APP_ICON } from './lib/icon.js';
 import { authErrorMessage } from './lib/authMessages.js';
+import { makeAccountBackup, mergeAccountBackup, isEmptyState } from './lib/backup.js';
+const APP_VERSION = '1.6.0';
 import QRCode from 'qrcode';
 import {
   mergeReceiptsIntoGroup, pendingReceipts, dataUrlBytes, RECEIPT_TARGET_BYTES,
@@ -163,7 +165,10 @@ export default function App() {
   const [syncMsg, setSyncMsg] = useState('');
   const stateRef = useRef(state);
   stateRef.current = state;
+  const [backupInfo, setBackupInfo] = useState({ lastAt: 0, busy: false, error: '' });
   const syncedRef = useRef(new Map()); // groupId -> JSON last synced
+  const backupHashRef = useRef(''); // snapshot JSON last backed up
+  const backupReadyRef = useRef(null); // uid whose restore check finished
   const receiptSyncedRef = useRef(new Map()); // groupId/expenseId -> dataUrl uploaded
 
   const cloudRef = useRef(null);
@@ -215,55 +220,66 @@ export default function App() {
     try { await cloudRef.current?.signOutCloud(); } catch { /* ignore */ }
     localStorage.removeItem('roommate-cloud');
     setCloudUser(null); setSyncMsg('');
+    backupReadyRef.current = null; backupHashRef.current = '';
+    setBackupInfo({ lastAt: 0, busy: false, error: '' });
     setView(null); setTab('home'); setShowWelcome(true);
   };
 
-  // On sign-in: tag self with uid, upload local groups, then live-watch.
+  // On sign-in: restore the account backup first (new phone = full
+  // restore; both phones have data = per-group newer-wins merge),
+  // then upload and live-watch. Personal Expenses restore too, always
+  // separate from groups.
   useEffect(() => {
     if (!cloudUser) return undefined;
     setShowWelcome(false);
-    // First launch + sign-in: profile comes from the account, then
-    // straight to Home (Create/Join live there — no group form).
-    if (!stateRef.current.me) {
-      const name = cloudUser.name
-        || cloudUser.email.split('@')[0] || 'RoomMate user';
-      setState((st) => (st.me ? st : {
-        ...st,
-        me: { id: cloudUser.uid, name, upiId: '', uid: cloudUser.uid },
-        settings: { ...st.settings, email: cloudUser.email || st.settings.email },
-      }));
-    }
     let unwatch = null;
     let cancelled = false;
     (async () => {
       try {
         setSyncMsg('☁️ Syncing…');
-        const cur = stateRef.current;
-        if (cur.me && cur.me.uid !== cloudUser.uid) {
-          setState((st) => ({
-            ...st,
-            me: { ...st.me, uid: cloudUser.uid },
-            groups: st.groups.map((g) => {
-              const ng = normalizeGroup(g, st.me.id);
-              return {
-                ...ng,
+        let cur = stateRef.current;
+        // First launch + sign-in: profile comes from the account, then
+        // straight to Home (Create/Join live there — no group form).
+        if (!cur.me) {
+          const name = cloudUser.name
+            || cloudUser.email.split('@')[0] || 'RoomMate user';
+          cur = { ...cur,
+            me: { id: cloudUser.uid, name, upiId: '', uid: cloudUser.uid },
+            settings: { ...cur.settings, email: cloudUser.email || cur.settings.email } };
+        }
+        if (cur.me.uid !== cloudUser.uid) {
+          cur = { ...cur,
+            me: { ...cur.me, uid: cloudUser.uid },
+            groups: cur.groups.map((g) => {
+              const ng = normalizeGroup(g, cur.me.id);
+              return { ...ng,
                 // If I am the creator, my Firebase uid becomes creatorUid,
                 // so only I can delete the group from any phone.
-                creatorUid: ng.creatorId === st.me.id ? cloudUser.uid : ng.creatorUid,
-                members: ng.members.map((m) => (m.id === st.me.id ? { ...m, uid: cloudUser.uid } : m)),
-              };
-            }),
-          }));
+                creatorUid: ng.creatorId === cur.me.id ? cloudUser.uid : ng.creatorUid,
+                members: ng.members.map((m) => (m.id === cur.me.id ? { ...m, uid: cloudUser.uid } : m)) };
+            }) };
         }
         const cloud = cloudRef.current ?? await loadCloud();
         cloudRef.current = cloud;
+        let restored = false;
+        try {
+          const backup = await cloud.fetchAccountBackup(cloudUser.uid);
+          if (backup) {
+            const wasEmpty = isEmptyState(cur);
+            cur = mergeAccountBackup(cur, backup, { uid: cloudUser.uid });
+            restored = wasEmpty && cur.groups.length > 0;
+            setBackupInfo((b) => ({ ...b, lastAt: backup.updatedAt ?? b.lastAt }));
+          }
+        } catch { /* backup rules may not be published yet; group sync still works */ }
+        cur = applyRecurring(cur);
+        if (cancelled) return;
+        stateRef.current = cur;
+        setState(cur);
         const { groups: uploaded, receiptErrors } =
-          await cloud.uploadAll(stateRef.current.groups, cloudUser.uid);
+          await cloud.uploadAll(cur.groups, cloudUser.uid);
         uploaded.forEach((g) => syncedRef.current.set(g.id, JSON.stringify(g)));
-        // Pending local receipts went up with uploadAll; remember them so the
-        // receipt effect does not re-upload, and clear queued deletions.
         const failed = new Set(receiptErrors.map((r) => `${r.groupId}/${r.expenseId}`));
-        for (const g of stateRef.current.groups) {
+        for (const g of cur.groups) {
           for (const e of g.expenses ?? []) {
             if (e.receipt && !failed.has(`${g.id}/${e.id}`)) {
               receiptSyncedRef.current.set(`${g.id}/${e.id}`, e.receipt);
@@ -277,6 +293,20 @@ export default function App() {
           try { await cloud.deleteReceipt(d.groupId, d.expenseId); } catch { /* already gone */ }
         }
         try { localStorage.removeItem(DELETED_RECEIPTS_KEY); } catch { /* ignore */ }
+        // Initial account backup of the merged state; from here the
+        // auto-backup effect keeps it current on every change.
+        backupReadyRef.current = cloudUser.uid;
+        try {
+          const saved = await cloud.uploadAccountBackup(cur, cloudUser, APP_VERSION);
+          backupHashRef.current = JSON.stringify(
+            makeAccountBackup(cur, { uid: cloudUser.uid, now: 0 }).state);
+          setBackupInfo({ lastAt: saved.updatedAt, busy: false, error: '' });
+        } catch (err) {
+          setBackupInfo((b) => ({ ...b, busy: false,
+            error: err?.message?.includes('too large')
+              ? err.message
+              : 'Automatic backup could not save yet — please check your internet or the Firestore rules.' }));
+        }
         if (cancelled) return;
         unwatch = cloud.watchGroups(cloudUser.uid, (remote) => {
           remote.forEach((g) => syncedRef.current.set(g.id, JSON.stringify(g)));
@@ -285,8 +315,6 @@ export default function App() {
             const groups = cloud.mergeGroups(st.groups, remote.filter((g) => !deleted.has(g.id)));
             const activeGroupId = groups.some((g) => g.id === st.activeGroupId)
               ? st.activeGroupId : groups[0]?.id ?? st.activeGroupId;
-            // Reinstall / new phone: if my uid is a member under a
-            // different local id, adopt that id so balances match.
             let me = st.me;
             if (me && !groups.some((g) => g.members.some((m) => m.id === me.id))) {
               const mine = groups.flatMap((g) => g.members)
@@ -295,7 +323,9 @@ export default function App() {
             }
             return { ...st, me, groups, activeGroupId };
           });
-          setSyncMsg('☁️ Live sync is on — everyone sees the same accounts on their phone.');
+          setSyncMsg(restored
+            ? '☁️ Welcome back — your backup was restored to this phone, and live sync is on.'
+            : '☁️ Live sync is on — everyone sees the same accounts on their phone.');
         }, () => setSyncMsg('⚠️ Sync stopped — please check whether the Firestore rules are published.'));
       } catch {
         if (!cancelled) setSyncMsg('⚠️ Sync failed — please check your internet or the Firestore rules.');
@@ -303,6 +333,85 @@ export default function App() {
     })();
     return () => { cancelled = true; unwatch?.(); };
   }, [cloudUser]);
+
+  // Automatic account backup: every change while signed in is saved
+  // to users/{uid}/backup/main (debounced). Same account on another
+  // phone restores groups + Personal Expenses + settings/profile.
+  useEffect(() => {
+    if (!cloudUser || backupReadyRef.current !== cloudUser.uid) return undefined;
+    const hash = JSON.stringify(
+      makeAccountBackup(state, { uid: cloudUser.uid, now: 0 }).state);
+    if (hash === backupHashRef.current) return undefined;
+    const timer = setTimeout(async () => {
+      try {
+        const cloud = cloudRef.current ?? await loadCloud();
+        cloudRef.current = cloud;
+        const cur = stateRef.current;
+        const saved = await cloud.uploadAccountBackup(cur, cloudUser, APP_VERSION);
+        backupHashRef.current = JSON.stringify(
+          makeAccountBackup(cur, { uid: cloudUser.uid, now: 0 }).state);
+        setBackupInfo({ lastAt: saved.updatedAt, busy: false, error: '' });
+      } catch (err) {
+        setBackupInfo((b) => ({ ...b, busy: false,
+          error: err?.message?.includes('too large')
+            ? err.message
+            : 'Automatic backup could not save yet — it will retry on the next change.' }));
+      }
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [state, cloudUser]);
+
+  const backupNow = async () => {
+    if (!cloudUser) return;
+    setBackupInfo((b) => ({ ...b, busy: true, error: '' }));
+    try {
+      const cloud = cloudRef.current ?? await loadCloud();
+      cloudRef.current = cloud;
+      const saved = await cloud.uploadAccountBackup(stateRef.current, cloudUser, APP_VERSION);
+      backupHashRef.current = JSON.stringify(
+        makeAccountBackup(stateRef.current, { uid: cloudUser.uid, now: 0 }).state);
+      backupReadyRef.current = cloudUser.uid;
+      setBackupInfo({ lastAt: saved.updatedAt, busy: false, error: '' });
+    } catch (err) {
+      setBackupInfo((b) => ({ ...b, busy: false,
+        error: err?.message?.includes('too large') ? err.message
+          : 'Backup failed — please check your internet or the Firestore rules.' }));
+    }
+  };
+  const restoreNow = async () => {
+    if (!cloudUser) return;
+    setBackupInfo((b) => ({ ...b, busy: true, error: '' }));
+    try {
+      const cloud = cloudRef.current ?? await loadCloud();
+      cloudRef.current = cloud;
+      const backup = await cloud.fetchAccountBackup(cloudUser.uid);
+      if (!backup) {
+        setBackupInfo((b) => ({ ...b, busy: false,
+          error: 'No backup found for this account yet. Tap "Back up now" first.' }));
+        return;
+      }
+      const when = backup.updatedAt
+        ? new Date(backup.updatedAt).toLocaleString() : 'unknown time';
+      if (!window.confirm(`Restore the backup from ${when}? Newer data on this phone is kept — groups merge by last change, nothing newer is lost.`)) {
+        setBackupInfo((b) => ({ ...b, busy: false }));
+        return;
+      }
+      const merged = applyRecurring(
+        mergeAccountBackup(stateRef.current, backup, { uid: cloudUser.uid }));
+      stateRef.current = merged;
+      setState(merged);
+      await cloud.uploadAll(merged.groups, cloudUser.uid);
+      const saved = await cloud.uploadAccountBackup(merged, cloudUser, APP_VERSION);
+      backupHashRef.current = JSON.stringify(
+        makeAccountBackup(merged, { uid: cloudUser.uid, now: 0 }).state);
+      backupReadyRef.current = cloudUser.uid;
+      setBackupInfo({ lastAt: saved.updatedAt, busy: false, error: '' });
+      setSyncMsg('☁️ Backup restored — groups, Personal Expenses and settings are back.');
+    } catch {
+      setBackupInfo((b) => ({ ...b, busy: false,
+        error: 'Restore failed — please check your internet or the Firestore rules.' }));
+    }
+  };
 
   // Debounced write-through: local group changes go to Firestore.
   useEffect(() => {
@@ -395,7 +504,8 @@ export default function App() {
         ? { ...normalizeGroup(fn(normalizeGroup(g, s.me?.id)), s.me?.id), updatedAt: Date.now() }
         : g)) }));
   const setSettings = (patch) =>
-    setState((s) => ({ ...s, settings: { ...s.settings, ...patch } }));
+    setState((s) => ({ ...s, settingsUpdatedAt: Date.now(),
+      settings: { ...s.settings, ...patch } }));
   const playSound = () => { if (settings.sound) beep(); };
 
   // Shared receipts: listen to the open group's receipts subcollection and
@@ -1261,7 +1371,7 @@ export default function App() {
                   const name = e.target.value.trim();
                   if (!name) return;
                   setState((s) => ({
-                    ...s, me: { ...s.me, name },
+                    ...s, settingsUpdatedAt: Date.now(), me: { ...s.me, name },
                     groups: s.groups.map((g) => ({
                       ...g, members: g.members.map((m) => (m.id === s.me.id ? { ...m, name } : m)),
                     })),
@@ -1287,12 +1397,30 @@ export default function App() {
                   <button className="ghost" onClick={handleSignOut}>Sign out</button>
                 </div>
                 <p className="muted">{syncMsg || '☁️ Live sync is on.'}</p>
+                <p className="muted">💾 <strong>Automatic backup is on</strong> for {cloudUser.email}.
+                  Your groups, Personal Expenses (always separate) and settings are
+                  backed up to this account. Sign in with the same account on another
+                  phone and everything is restored automatically.
+                  {backupInfo.lastAt
+                    ? <> Last backed up: <strong>{new Date(backupInfo.lastAt).toLocaleString()}</strong>.</>
+                    : ' First backup is being saved…'}</p>
+                {backupInfo.error && <p className="muted">⚠️ {backupInfo.error}</p>}
+                <div className="row">
+                  <button className="ghost" disabled={backupInfo.busy} onClick={backupNow}>
+                    {backupInfo.busy ? 'Working…' : '💾 Back up now'}
+                  </button>
+                  <button className="ghost" disabled={backupInfo.busy} onClick={restoreNow}>
+                    ♻️ Restore from backup
+                  </button>
+                </div>
               </>
             ) : (
               <>
                 <strong>☁️ Live accounts on everyone's phone</strong>
                 <p className="muted">Sign in with Google — your groups will sync to the cloud,
-                  and friends can join with the invite code to see the same accounts live. The app also works fully without sign-in.</p>
+                  everything (including Personal Expenses) is backed up automatically to
+                  your account, and friends can join with the invite code to see the same
+                  accounts live. The app also works fully without sign-in.</p>
                 <button className="primary wide" onClick={handleSignIn}>
                   Sign in with Google
                 </button>
@@ -1352,7 +1480,7 @@ export default function App() {
               onBlur={(e) => {
                 const upiId = e.target.value.trim();
                 setState((s) => ({
-                  ...s, me: { ...s.me, upiId },
+                  ...s, settingsUpdatedAt: Date.now(), me: { ...s.me, upiId },
                   groups: s.groups.map((g) => ({
                     ...g, members: g.members.map((m) => (m.id === s.me.id ? { ...m, upiId } : m)),
                   })),
@@ -1389,11 +1517,11 @@ export default function App() {
             </button>
             </>)}
             <button className="settings-row" onClick={exportBackup}>
-              <span>💾 JSON Backup download<br /><span className="muted small">All your data in one file — keep it in Drive (a Drive-backup substitute)</span></span>
+              <span>💾 Backup file for Google Drive<br /><span className="muted small">Download all your data in one file and save it to your Google Drive</span></span>
               <span>›</span>
             </button>
             <label className="settings-row file-row">
-              <span>♻️ JSON Backup import<br /><span className="muted small">Restore data from a backup file (replaces current data)</span></span>
+              <span>♻️ Restore from backup file<br /><span className="muted small">Pick the backup file from Google Drive (replaces current data)</span></span>
               <span>›</span>
               <input type="file" accept=".json,application/json" hidden
                 onChange={(e) => { importBackup(e.target.files?.[0]); e.target.value = ''; }} />
@@ -1409,7 +1537,7 @@ export default function App() {
               <span>🛡️ Privacy policy</span><span>›</span>
             </button>
             <button className="settings-row" onClick={() => setHelpModal('terms')}>
-              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.5.2</span></span><span>›</span>
+              <span>📜 Terms of use<br /><span className="muted small">Terms &amp; Conditions · Version 1.6.0</span></span><span>›</span>
             </button>
           </section>
 
@@ -1417,7 +1545,7 @@ export default function App() {
           <section className="card about-card">
             <img className="about-icon" src={APP_ICON} alt="RoomMate app icon" width="96" height="96" />
             <h2>RoomMate</h2>
-            <p className="muted">Split Expenses · Version 1.5.2</p>
+            <p className="muted">Split Expenses · Version 1.6.0</p>
             <p>A simple app for splitting expenses between roommates,
               friends and family — create a group, add expenses, see who
               pays whom and how much, and settle up with UPI.</p>
@@ -1445,7 +1573,7 @@ export default function App() {
               }
             }}>🗑️ Delete data (from this phone)</button>
           </section>
-          <p className="developer-credit">RoomMate 1.5.2 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
+          <p className="developer-credit">RoomMate 1.6.0 · Developed by <strong>Rakibul Islam (Rocky)</strong></p>
         </main>
       )}
 
